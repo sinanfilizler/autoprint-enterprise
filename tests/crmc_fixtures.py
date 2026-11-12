@@ -19,7 +19,8 @@ def page(order_id, lines, label=True, name="Test Customer"):
 
 
 def item(sku, qty=1, title="Personalized Ornament", fields=None, gift=True):
-    out = [f"{sku} - (QTY: {qty}) - {title}"]
+    # Amazon gibi: adet 1'den büyükse yıldızlı "(QTY: *4*)"
+    out = [f"{sku} - (QTY: {qty if qty == 1 else f'*{qty}*'}) - {title}"]
     for i, (k, v) in enumerate((fields or {}).items(), 1):
         out.append(f"{i}. {k}: {v}")
     out.append(f"{len(fields or {}) + 1}. GIFT BOX: " + ("Yes, add gift box." if gift else "No, thank you!"))

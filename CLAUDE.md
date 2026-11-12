@@ -150,6 +150,10 @@ Streamlit, Render/Railway free tier, Google Sheets API (gspread), Python watchdo
   kalır, kullanıcı kararı). "Sadece ROUND/HEART" kapsamında MIXED, SNOWGLOBE, ? ve sadece yabancı
   SKU'lu bloklar hep girer; basıldı işareti sadece PDF'e giren bloklara. Damga sonuna R/H/SG/MIX/?
   (MIX: "R: ... | H: ...").
+- Kalem satırı "crmc2471 - (QTY: 1) - Başlık"; adet 1'den büyükse Amazon yıldızlar: "(QTY: *4*)".
+  Tek okuyucu parse_item_line (başka yerde QTY regex'i yazma). Sayfa/satır sonunda bölünmüş
+  "(QTY:" sonraki satırla birleştirilir; QTY içerip okunamayan satır "Okunamayan SKU satırı" uyarısı.
+  Adet>1 blok: tabloda "Adet>1" sütunu, damga sonunda " · ADET crmc2471 x4", özet sayfasında sayısı.
 - Testler: python3 -m unittest tests.test_crmc_packages (sentetik PDF'ler, tests/crmc_fixtures.py).
   Gerçek ZIP'ler için tests/local_samples/ (gitignore'lu) + python3 tests/crmc_smoke.py [--pdf].
 - Kullanıcı Türkçe konuşur; kodda ve arayüzde mevcut İngilizce/Türkçe karışık stile uy.

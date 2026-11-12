@@ -32,8 +32,12 @@ BLOCKS_PER_FILE = 100
 OTHER_LABEL = "DİĞER SKU'LU BLOKLAR"
 
 _ORDER_RE = re.compile(r"\b\d{3}-\d{7}-\d{7}\b")
-# Adet 1'den büyükse panel yıldızla vurgular: "(QTY: *2*)"
-_ITEM_RE = re.compile(r"^\s*(\S+)\s*-\s*\(\s*QTY\s*:\s*\**\s*(\d+)\s*\**\s*\)\s*-?\s*(.*)$", re.IGNORECASE)
+# Kalem satırı "crmc2471 - (QTY: 1) - New Orleans". Adet 1'den büyükse Amazon yıldızla sarar:
+# "(QTY: *4*)", "(QTY:*4*)", "(QTY: * 4 *)". Sadece parse_item_line kullanır.
+_ITEM_RE = re.compile(r"^\s*(\S+?)\s*-\s*\(\s*QTY\s*:\s*\**\s*(\d+)\s*\**\s*\)\s*(?:-\s*)?(.*)$", re.IGNORECASE)
+# Sayfa/satır sonunda bölünmüş kalem başı: "crmc2471 - (QTY:" veya "crmc2471 - (QTY: *4"
+_ITEM_HEAD_RE = re.compile(r"^\s*\S+?\s*-\s*\(\s*QTY\b[^)]*$", re.IGNORECASE)
+_QTY_WORD_RE = re.compile(r"\(\s*QTY\b", re.IGNORECASE)
 # "N. ANAHTAR: değer"; aynı satırda birden çok alan olabilir: "1. NAME: Quin 2. YEAR: 2026"
 _FIELD_RE = re.compile(r"(?:^|(?<=\s))(\d+)\.\s*([A-Z][A-Z0-9 /&'()-]*?)\s*:\s*")
 _CHROME_SUFFIX_RE = re.compile(r"\s*\(\d+\)$")
@@ -135,6 +139,15 @@ class Block:
     def page_count(self) -> int:
         return len(self.pages)
 
+    @property
+    def qty_total(self) -> int:
+        return sum(i.qty for i in self.items)
+
+    @property
+    def multi_qty(self) -> str:
+        """Adedi 1'den büyük kalemler: 'crmc2471 x4, crmc1 x3'; yoksa ''. Elle eşlemede dikkat ister."""
+        return ", ".join(f"{i.sku} x{i.qty}" for i in self.items if i.qty > 1)
+
 
 @dataclass
 class Package:
@@ -186,12 +199,24 @@ def _left_lines(page) -> list[dict]:
     return [ln for ln in left.extract_text_lines(strip=True, return_chars=False) if ln["text"]]
 
 
-def _parse_items(pages_lines: list[list[dict]]) -> list[Item]:
+def parse_item_line(text: str) -> tuple[str, int, str] | None:
+    """Kalem satırı → (sku, adet, başlık); kalem satırı değilse None. Yıldızlı adet de okunur."""
+    m = _ITEM_RE.match(text or "")
+    if not m:
+        return None
+    return m.group(1).strip(), int(m.group(2)), m.group(3).strip()
+
+
+def _parse_items(pages_lines: list[list[dict]]) -> tuple[list[Item], list[str]]:
     """
     Kalem satırlarını ve 'N. ANAHTAR: değer' satırlarını sayfalar boyunca okur.
     Satıra kayan başlık/değer, hemen altındaki (araya boşluk girmeyen) satırlardan eklenir.
+    Bölünmüş kalem başı ("crmc2471 - (QTY:") kalanını sonraki satırda (sayfa değişse de) arar.
+    Dönüş: (kalemler, QTY içerip okunamayan satırlar).
     """
     items: list[Item] = []
+    unread: list[str] = []
+    head = None                # bölünmüş kalem başı, kalanı bekleniyor
     for lines in pages_lines:
         target = None          # ("title", item) | ("field", item, key) — devam satırı nereye
         prev = None
@@ -199,12 +224,23 @@ def _parse_items(pages_lines: list[list[dict]]) -> list[Item]:
             text = ln["text"]
             close = prev is not None and (ln["top"] - prev["bottom"]) <= max(6.0, (prev["bottom"] - prev["top"]) * 0.9)
             prev = ln
-            m = _ITEM_RE.match(text)
-            if m:
-                item = Item(sku=m.group(1).strip(), qty=int(m.group(2)), title=m.group(3).strip())
+            parsed = parse_item_line(text)
+            if parsed is None and head is not None:
+                parsed = parse_item_line(f"{head} {text}")
+                if parsed is not None:
+                    head = None
+            if parsed is None and _ITEM_HEAD_RE.match(text):
+                if head is not None:
+                    unread.append(head)
+                head, target = text, None
+                continue
+            if parsed:
+                item = Item(sku=parsed[0], qty=parsed[1], title=parsed[2])
                 items.append(item)
                 target = ("title", item)
                 continue
+            if _QTY_WORD_RE.search(text):
+                unread.append(text)
             fields = list(_FIELD_RE.finditer(text))
             if fields and fields[0].start() == 0 and items:
                 for f, nxt in zip(fields, fields[1:] + [None]):
@@ -220,7 +256,9 @@ def _parse_items(pages_lines: list[list[dict]]) -> list[Item]:
                     it.fields[key] = f"{it.fields[key]} {text}".strip()
             else:
                 target = None
-    return items
+    if head is not None:
+        unread.append(head)
+    return items, unread
 
 
 def parse_slips(pdf_bytes: bytes, package_id: str, zip_name: str) -> tuple[list[Block], list[dict]]:
@@ -256,7 +294,9 @@ def parse_slips(pdf_bytes: bytes, package_id: str, zip_name: str) -> tuple[list[
             block_lines.setdefault(id(blocks[-1]), []).append(lines)
 
     for b in blocks:
-        b.items = _parse_items(block_lines.get(id(b), []))
+        b.items, unread = _parse_items(block_lines.get(id(b), []))
+        for text in unread:
+            warnings.append(_warn("Okunamayan SKU satırı", package_id, b.order_id, f"sayfa {b.pages[0] + 1}: {text}"))
         if not b.items:
             warnings.append(_warn("SKU okunamadı", package_id, b.order_id, f"sayfa {b.pages[0] + 1}"))
     return blocks, warnings
@@ -572,7 +612,8 @@ def _t(text: str) -> str:
 
 
 def stamp_text(run_id: str, num: int, page_no: int, block: Block) -> str:
-    """'<run> · #037 · 1/2 · R' ; MIXED: '... · MIX R: crmc1320 | H: crm1228' ; yabancı: '... · DİĞER'"""
+    """'<run> · #037 · 1/2 · R' ; MIXED: '... · MIX R: crmc1320 | H: crm1228' ; yabancı: '... · DİĞER' ;
+    adet>1: '... · ADET crmc2471 x4'"""
     text = f"{run_id} · #{num:03d} · {page_no}/{block.page_count}"
     if block.shape:
         text += f" · {SHAPE_LABEL[block.shape]}"
@@ -581,6 +622,8 @@ def stamp_text(run_id: str, num: int, page_no: int, block: Block) -> str:
                                      for sh in SKU_SHAPES if block.shape_skus.get(sh))
     if block.is_other:
         text += " · DİĞER"
+    if block.multi_qty:
+        text += f" · ADET {block.multi_qty}"
     return text
 
 
@@ -662,6 +705,9 @@ def _summary_pages(blocks: list[Block], run_id: str, warn_counts: dict[str, int]
     line(f"Toplam blok: {len(blocks)}    Toplam sayfa: {sum(b.page_count for b in blocks)}    "
          f"Paket: {len({b.package_id for b in blocks})}", 11, bold)
     line(f"{OTHER_LABEL}: {len(others)} blok" + (f"  ({', '.join(other_skus)})" if other_skus else ""), 10)
+    multi = [b for b in blocks if b.multi_qty]
+    if multi:
+        line(f"Adet>1 blok: {len(multi)}  (damgada 'ADET sku xN', elle eşlerken dikkat)", 10, bold)
     if any(b.shape for b in blocks):
         for r in _section_ranges(blocks):
             line(r, 10)

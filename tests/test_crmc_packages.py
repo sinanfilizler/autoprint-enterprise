@@ -88,6 +88,78 @@ class ParseTests(unittest.TestCase):
         it = parse([page(OID[0], lines)])[0][0].items[0]
         self.assertEqual((it.sku, it.qty, it.title, it.fields["NAME"]), ("crmc2385", 2, "Colombia", "Ana"))
 
+    def test_item_line_variants(self):
+        cases = {
+            "crmc2471 - (QTY: 4) - New Orleans": ("crmc2471", 4, "New Orleans"),
+            "crmc2471 - (QTY: *4*) - New Orleans": ("crmc2471", 4, "New Orleans"),
+            "crmc2471 - (QTY:*4*) - New Orleans": ("crmc2471", 4, "New Orleans"),
+            "crmc2471 - (QTY: * 4 *) - New Orleans": ("crmc2471", 4, "New Orleans"),
+            "crmc2471-(qty :  *12* )-New Orleans": ("crmc2471", 12, "New Orleans"),
+            "crmc2471 - (QTY: 1) - New Orleans": ("crmc2471", 1, "New Orleans"),
+            "crmc2907 - (QTY: *2*) - Mr. & Mrs. - Wedding": ("crmc2907", 2, "Mr. & Mrs. - Wedding"),
+            "crmc1 - (QTY: *3*)": ("crmc1", 3, ""),
+        }
+        for line, want in cases.items():
+            self.assertEqual(cp.parse_item_line(line), want, line)
+        for line in ["1. NAME: Ana", "Order ID: 111-0000001-0000001", "crmc2471 - (QTY: ) - X", ""]:
+            self.assertIsNone(cp.parse_item_line(line), line)
+
+    def test_starred_qty_synthetic_slip(self):
+        lines = ["crmc2471 - (QTY: *4*) - New Orleans", "1. NAME: Emily & Jack", "Forever Together",
+                 "2. YEAR: 2026", "3. GIFT BOX: Yes, add gift", "box."]
+        blocks, warns = parse([page(OID[0], lines)])
+        it = blocks[0].items[0]
+        self.assertEqual((it.sku, it.qty, it.title), ("crmc2471", 4, "New Orleans"))
+        self.assertEqual(it.fields["NAME"], "Emily & Jack Forever Together")
+        self.assertTrue(it.gift_box)
+        self.assertEqual((blocks[0].qty_total, blocks[0].multi_qty), (4, "crmc2471 x4"))
+        self.assertEqual(warns, [])
+
+    def test_unstarred_qty(self):
+        blocks, _ = parse([page(OID[0], item("crmc2471", 1, "New Orleans"))])
+        self.assertEqual((blocks[0].items[0].qty, blocks[0].qty_total, blocks[0].multi_qty), (1, 1, ""))
+
+    def test_two_skus_starred_and_single(self):
+        blocks, warns = parse([page(OID[0], item("crmc2471", 3, "New Orleans", {"NAME": "Ana"})
+                                    + item("crmc1084", 1, "Daughter Xmas", {"NAME": "Lu"}, gift=False))])
+        b = blocks[0]
+        self.assertEqual([(i.sku, i.qty, i.title) for i in b.items],
+                         [("crmc2471", 3, "New Orleans"), ("crmc1084", 1, "Daughter Xmas")])
+        self.assertEqual((b.qty_total, b.multi_qty, b.gift_box), (4, "crmc2471 x3", True))
+        self.assertEqual(warns, [])
+
+    def test_starred_item_at_page_end(self):
+        # Kalem satırı sayfanın son satırı, kişiselleştirme ve GIFT BOX devam sayfasında
+        blocks, warns = parse([
+            page(OID[0], item("crmc1", fields={"NAME": "A"}) + ["crmc2471 - (QTY: *4*) - New Orleans"]),
+            page(OID[0], ["1. NAME: Emily", "2. YEAR: 2026", "3. GIFT BOX: Yes, add gift box."], label=False),
+        ])
+        self.assertEqual(len(blocks), 1)
+        it = blocks[0].items[1]
+        self.assertEqual((it.sku, it.qty, it.fields["NAME"], it.gift_box), ("crmc2471", 4, "Emily", True))
+        self.assertEqual(warns, [])
+
+    def test_item_line_split_across_pages(self):
+        # "(QTY:" sayfa sonunda kesilmiş, kalanı devam sayfasında başlıktan sonra
+        blocks, warns = parse([
+            page(OID[0], item("crmc1") + ["crmc2471 - (QTY:"]),
+            page(OID[0], ["*4*) - New Orleans", "1. NAME: Emily", "2. GIFT BOX: No, thank you!"], label=False),
+        ])
+        self.assertEqual([(i.sku, i.qty, i.title) for i in blocks[0].items],
+                         [("crmc1", 1, "Personalized Ornament"), ("crmc2471", 4, "New Orleans")])
+        self.assertEqual(blocks[0].items[1].fields["NAME"], "Emily")
+        self.assertEqual(warns, [])
+
+    def test_item_line_split_within_page(self):
+        blocks, _ = parse([page(OID[0], ["crmc2471 - (QTY: *4", "*) - New Orleans", "1. NAME: Emily"])])
+        self.assertEqual([(i.sku, i.qty, i.title) for i in blocks[0].items], [("crmc2471", 4, "New Orleans")])
+
+    def test_unreadable_qty_line_warns(self):
+        blocks, warns = parse([page(OID[0], item("crmc1") + ["crmc9 - (QTY: four) - Odd"])])
+        self.assertEqual(blocks[0].skus, ["crmc1"])
+        self.assertEqual([w["tür"] for w in warns], ["Okunamayan SKU satırı"])
+        self.assertIn("crmc9", warns[0]["detay"])
+
     def test_other_prefix_skus(self):
         blocks, _ = parse([page(OID[0], item("PO-1234") + item("GX55"))])
         self.assertEqual(blocks[0].skus, ["PO-1234", "GX55"])
@@ -361,6 +433,14 @@ class ShapeTests(unittest.TestCase):
             "R1 · #007 · 1/1 · R · DİĞER",
             "R1 · #007 · 1/1 · DİĞER",
         ])
+
+    def test_stamp_and_summary_multi_qty(self):
+        blocks, _, _ = shaped_blocks([page(OID[0], item("crmc1", 3) + item("crmc20")),
+                                      page(OID[1], item("crmc1"))])
+        self.assertEqual(cp.stamp_text("R1", 1, 1, blocks[0]), "R1 · #001 · 1/1 · R · ADET crmc1 x3")
+        self.assertEqual(cp.stamp_text("R1", 2, 1, blocks[1]), "R1 · #002 · 1/1 · R")
+        rows = {r["sku"]: r for r in cp.summary_rows(blocks)}
+        self.assertEqual((rows["crmc1"]["blok"], rows["crmc1"]["adet"]), (2, 4))
 
     def test_partial_pdf_and_printed(self):
         blocks, _, slips = shaped_blocks([

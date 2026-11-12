@@ -28,7 +28,8 @@ def _block_rows(blocks, selected, printed) -> pd.DataFrame:
             "Şekil": cp.SHAPE_LABEL.get(b.shape, ""),
             "Bölüm": "DİĞER" if b.is_other else "",
             "SKU": ", ".join(b.skus) or "?",
-            "Adet": sum(i.qty for i in b.items),
+            "Adet": b.qty_total,
+            "Adet>1": f"⚠️ {b.multi_qty}" if b.multi_qty else "",
             "Gift box": "✓" if b.gift_box else "",
             "Kişisel": "✓" if b.has_personalization else "",
             "Order ID": b.order_id or "?",
@@ -96,10 +97,11 @@ def render_crmc_package(sc) -> None:
     else:
         sku_shapes = cp.assign_shapes(res.blocks, prefixes, index, cp.load_manual_shapes())
 
-    m1, m2, m3, m4 = st.columns(4)
+    m1, m2, m3, m6, m4 = st.columns(5)
     m1.metric("Blok", len(candidates))
     m2.metric("Sayfa", sum(b.page_count for b in candidates))
     m3.metric("Diğer SKU'lu blok", sum(b.is_other for b in candidates))
+    m6.metric("Adet>1 blok", sum(bool(b.multi_qty) for b in candidates))
     m4.metric("Uyarı", len(warnings))
     if index is not None:
         cnt = Counter(b.shape for b in candidates)

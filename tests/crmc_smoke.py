@@ -32,7 +32,8 @@ def main() -> int:
         print(f"\n== {pkg.zip_name}  ({len(pkg.blocks)} blok)")
         for b in pkg.blocks:
             flags = " ".join(f for f, on in [("DİĞER", b.is_other), ("BELİRSİZ", b.ambiguous),
-                                             ("GIFT", b.gift_box), ("KİŞİSEL", b.has_personalization)] if on)
+                                             ("GIFT", b.gift_box), ("KİŞİSEL", b.has_personalization),
+                                             ("ADET>1", bool(b.multi_qty))] if on)
             items = ", ".join(f"{i.sku}x{i.qty}" for i in b.items) or "-"
             print(f"  {b.order_id or '?':<20} sayfa {','.join(str(p + 1) for p in b.pages):<8} {items:<40} {flags}")
     for r in res.retry:
