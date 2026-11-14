@@ -402,11 +402,9 @@ def _persona_to_order(rid: str, item_sku: str, persona: dict, idx: int = 0,
 
 
 def _action_queue(sc, item: dict) -> None:
-    """Replacement'ı orders.json'a yazar, Illustrator'ı tetikler,
-    status'a 'queued' işareti koyar. Label silinmez (Tamamlandı'da silinir)."""
-    from core.jsx_trigger import JSXTrigger, detect_product_type, resolve_font
-    from core.order_manager import OrderManager
-
+    """Replacement'ı ana kuyruğa (Queue sheet) ekler ve status'a 'queued' işareti koyar.
+    Illustrator'ı tetiklemez; baskı Kuyruk sekmesinden diğer siparişlerle birlikte gönderilir.
+    Label silinmez (Tamamlandı'da silinir)."""
     rid = item.get("replacement_id", "")
     try:
         p_data = json.loads(item.get("personalization", "{}"))
@@ -421,41 +419,34 @@ def _action_queue(sc, item: dict) -> None:
 
     orders = []
     for idx, it in enumerate(items_list):
-        orders.append(_persona_to_order(
+        order = _persona_to_order(
             rid,
             it.get("sku", ""),
             it.get("personalization", {}),
             idx,
             font_option=it.get("font_option", "SERIF"),
             color_option=it.get("color_option", "BLACK"),
-        ))
+        )
+        order["source"] = "internal"
+        orders.append(order)
 
-    # Font kodunu Illustrator'ın beklediği isme çevir (kuyruk akışıyla aynı)
-    for o in orders:
-        o["font_option"] = resolve_font(detect_product_type(o["sku"]), o["font_option"])
-
+    # Font kodu ham kalır; Kuyruk sekmesi gönderirken resolve_font uygular (manuel siparişle aynı)
     try:
-        OrderManager().add_orders(orders)
+        result = sc.append_queue(orders)
     except Exception as exc:
-        st.error(f"orders.json yazılamadı: {exc}")
+        st.error(f"Kuyruğa eklenemedi: {exc}")
         return
 
-    known   = [o for o in orders if detect_product_type(o["sku"]) != "unknown"]
-    unknown = [o["sku"] for o in orders if detect_product_type(o["sku"]) == "unknown"]
-    if unknown:
-        st.warning(f"Tanımlı template yok (tetiklenmedi): {', '.join(set(unknown))}")
-    if known:
-        try:
-            result = JSXTrigger().trigger_batch(known)
-            if result["success"]:
-                st.success(f"{len(known)} sipariş Illustrator'a gönderildi.")
-            else:
-                st.warning(f"Illustrator hatası: {result.get('error', '?')}")
-        except Exception as exc:
-            st.warning(f"JSX tetiklenemedi: {exc}")
+    if result["skipped_duplicates"]:
+        st.warning(
+            f"{result['skipped_duplicates']} kalem zaten kuyrukta veya daha önce basılmış, "
+            f"tekrar eklenmedi: {', '.join(result['skipped_ids'])}"
+        )
+    if result["added"] == 0:
+        return
 
     sc.update_replacement_status(rid, _add_flag(str(item.get("status", "")), "queued"))
-    st.success("Kuyruğa eklendi.")
+    st.success(f"{result['added']} kalem kuyruğa eklendi. Baskı için Kuyruk sekmesinden gönderin.")
     st.rerun()
 
 
