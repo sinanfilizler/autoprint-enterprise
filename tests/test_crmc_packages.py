@@ -660,7 +660,7 @@ class StampBrandTests(unittest.TestCase):
             self.assertGreater(self._pixel(slips, 600, RULE_TOP, 0), 0)    # sanity: orijinal çizgi var
             self.assertLess(self._pixel(slips, 600, RULE_TOP, 0), 200)
             self.assertEqual(self._pixel(data, 600, RULE_TOP), 255)         # çizgi kapandı
-            self.assertEqual(self._pixel(data, 200, RULE_TOP), 255)
+            self.assertEqual(self._pixel(data, 380, RULE_TOP), 255)         # alt yazının sağı
             for top in SEPARATORS:                                          # ayırıcılar duruyor
                 self.assertLess(self._pixel(data, 200, top), 200)
             self.assertLess(self._pixel(data, 600, 300), 245)               # label görseli (gri) duruyor
@@ -712,6 +712,24 @@ class StampBrandTests(unittest.TestCase):
         for pg in r.pages[1:]:
             walk(pg.get("/Resources"))
         self.assertEqual(len(seen), 1)                               # 3 sayfa, tek logo nesnesi
+
+    @unittest.skipUnless(cp.DEFAULT_FOOTER_FONT.exists(), "data/brand fontu yok (gitignore'lu)")
+    def test_footer_font_url_underlined(self):
+        pg = self._page(self._build(_branded_slips(), self.on))
+        fonts = {ch["fontname"].split("+")[-1] for ch in pg.chars if ch["text"] == "M" and ch["x0"] < 400}
+        self.assertTrue(any("Corsiva" in f for f in fonts), fonts)
+        url = [w for w in pg.extract_words() if w["text"] == "www.ornamentvillage.com"]
+        self.assertEqual(len(url), 1)
+        self.assertAlmostEqual(url[0]["bottom"] - url[0]["top"], 11, delta=1.5)
+        under = [ln for ln in pg.lines if ln["x0"] < 400 and abs(ln["top"] - (612 - 11 + cp.URL_UNDERLINE_GAP)) < 1]
+        self.assertEqual(len(under), 1)
+        self.assertAlmostEqual(under[0]["x1"], url[0]["x1"], delta=1.5)
+
+    def test_missing_footer_font_falls_back(self):
+        warns = []
+        pg = self._page(self._build(_branded_slips(), dict(self.on, CRMC_FOOTER_FONT="/yok/font.ttf"), warns))
+        self.assertIn("Made with love, just for you.", pg.extract_text())
+        self.assertIn("yazı fontu bulunamadı", [w["tür"] for w in warns])
 
     def test_missing_logo_warns(self):
         warns = []

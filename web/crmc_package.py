@@ -224,17 +224,21 @@ def _render_branding(selected, slips) -> dict:
         with st.form("crmc_brand_form"):
             on = st.toggle("Markalama açık", value=cfg["CRMC_BRANDING"])
             logo = st.text_input("Logo yolu (şeffaf PNG)", value=cfg["CRMC_LOGO_PATH"])
-            l1 = st.text_input("1. satır (kalın, boş = basılmaz)", value=cfg["CRMC_FOOTER_LINE1"])
-            l2 = st.text_input("2. satır (kalın, boş = basılmaz)", value=cfg["CRMC_FOOTER_LINE2"])
-            url = st.text_input("Site adresi (boş = basılmaz)", value=cfg["CRMC_FOOTER_URL"])
+            font = st.text_input("Yazı fontu (TTF, iki satır için)", value=cfg["CRMC_FOOTER_FONT"])
+            l1 = st.text_input("1. satır (boş = basılmaz)", value=cfg["CRMC_FOOTER_LINE1"])
+            l2 = st.text_input("2. satır (boş = basılmaz)", value=cfg["CRMC_FOOTER_LINE2"])
+            url = st.text_input("Site adresi (kalın, altı çizili; boş = basılmaz)", value=cfg["CRMC_FOOTER_URL"])
             qr = st.text_input("QR adresi (isteğe bağlı, boş = QR yok)", value=cfg["CRMC_QR_URL"])
             if st.form_submit_button("💾 Markalamayı kaydet"):
-                cfg.update({"CRMC_BRANDING": on, "CRMC_LOGO_PATH": logo.strip(), "CRMC_FOOTER_LINE1": l1,
+                cfg.update({"CRMC_BRANDING": on, "CRMC_LOGO_PATH": logo.strip(),
+                            "CRMC_FOOTER_FONT": font.strip(), "CRMC_FOOTER_LINE1": l1,
                             "CRMC_FOOTER_LINE2": l2, "CRMC_FOOTER_URL": url, "CRMC_QR_URL": qr.strip()})
                 cp.save_branding(cfg)
                 st.rerun()
         if cfg["CRMC_BRANDING"] and not os.path.exists(cfg["CRMC_LOGO_PATH"]):
             st.error(f"Logo bulunamadı: {cfg['CRMC_LOGO_PATH']}")
+        if cfg["CRMC_BRANDING"] and not os.path.exists(cfg["CRMC_FOOTER_FONT"]):
+            st.warning(f"Yazı fontu bulunamadı, kalın Arial kullanılacak: {cfg['CRMC_FOOTER_FONT']}")
         if selected and st.checkbox("Önizlemeyi göster (ilk bloğun ilk sayfası)", key="crmc_brand_preview"):
             b = selected[0]
             try:

@@ -26,6 +26,7 @@ PRINTED_FILE = Path(__file__).parent.parent / "data" / "crmc_printed.json"
 SHAPES_FILE = Path(__file__).parent.parent / "data" / "crmc_shapes.json"   # elle atanan SKU şekilleri
 BRANDING_FILE = Path(__file__).parent.parent / "data" / "crmc_branding.json"   # markalama ayarları (sekmeden)
 DEFAULT_LOGO = Path(__file__).parent.parent / "data" / "brand" / "ornament-village-logo.png"
+DEFAULT_FOOTER_FONT = Path(__file__).parent.parent / "data" / "brand" / "Monotype-Corsiva-Bold.ttf"
 
 SKIP_SUFFIXES = (".crdownload", ".tmp", ".part")
 MIN_AGE_SEC = 10            # son 10 sn'de değişen ZIP henüz yazılıyor olabilir
@@ -639,8 +640,11 @@ CONT_STAMP_X, CONT_STAMP_Y = 752.0, 12.0   # label'sız devam sayfası: sağ alt
 STAMP_LEFT_LIMIT = 405.0         # damga bunun soluna taşmasın (sol taraf ürün/marka alanı)
 LEFT_X1 = 400.0                  # çakışma kontrolünde "sol taraf"
 LOGO_X, LOGO_Y, LOGO_H = 8.0, 10.0, 44.0
-FOOTER_GAP, FOOTER_SIZE, FOOTER_MAX_X = 12.0, 9.5, 395.0
-FOOTER_ROWS = (("CRMC_FOOTER_LINE1", 38.0, True), ("CRMC_FOOTER_LINE2", 26.0, True), ("CRMC_FOOTER_URL", 13.0, False))
+FOOTER_GAP, FOOTER_MAX_X = 12.0, 395.0
+# (ayar anahtarı, taban y, stil, punto): iki satır el yazısı fontuyla, site adı kalın + altı çizili
+FOOTER_ROWS = (("CRMC_FOOTER_LINE1", 40.0, "script", 12.5), ("CRMC_FOOTER_LINE2", 26.0, "script", 12.5),
+               ("CRMC_FOOTER_URL", 11.0, "url", 11.0))
+URL_UNDERLINE_GAP, URL_UNDERLINE_W = 1.6, 0.7
 COLLIDE_MARGIN = 18.0
 RULE_MAX_THICK, RULE_PAD = 4.0, 2.0
 QR_SIZE = 44.0
@@ -648,6 +652,7 @@ QR_SIZE = 44.0
 BRANDING_DEFAULTS = {
     "CRMC_BRANDING": False,
     "CRMC_LOGO_PATH": str(DEFAULT_LOGO),
+    "CRMC_FOOTER_FONT": str(DEFAULT_FOOTER_FONT),
     "CRMC_FOOTER_LINE1": "Made with love, just for you.",
     "CRMC_FOOTER_LINE2": "Wishing you a joyful holiday season!",
     "CRMC_FOOTER_URL": "www.ornamentvillage.com",
@@ -723,6 +728,26 @@ def brand_fits(g: PageGeom) -> bool:
     return g.left_bottom <= g.height - LOGO_H - COLLIDE_MARGIN
 
 
+_footer_fonts: dict[str, str | None] = {}
+
+
+def _footer_font(path: str) -> str | None:
+    """Alt yazı satırları için TTF'i kaydeder; yüklenemezse None (kalın Arial'e düşülür)."""
+    if path in _footer_fonts:
+        return _footer_fonts[path]
+    name = None
+    if path and os.path.exists(path):
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+        try:
+            name = f"CRMC-Footer-{len(_footer_fonts)}"
+            pdfmetrics.registerFont(TTFont(name, path))
+        except Exception:
+            name = None
+    _footer_fonts[path] = name
+    return name
+
+
 LOGO_DPI = 300                   # logo her sayfaya gömülür; baskı çözünürlüğüne küçültülür (PDF boyutu)
 
 
@@ -789,19 +814,25 @@ def _brand_overlay(brand: dict, logo, box: tuple):
         c.drawImage(logo, llx + LOGO_X, lly + LOGO_Y, width=lw, height=LOGO_H, mask="auto")
         tx = LOGO_X + lw + FOOTER_GAP
     c.setFillGray(0)
+    c.setStrokeGray(0)
+    script = _footer_font(str(brand.get("CRMC_FOOTER_FONT") or "")) or bold
     end = tx
-    for key, y, is_bold in FOOTER_ROWS:
+    for key, y, style, size in FOOTER_ROWS:
         line = _t(str(brand.get(key) or "").strip())
         if not line:
             continue
-        font, size = (bold if is_bold else reg), FOOTER_SIZE
+        font = script if style == "script" else bold
         if tx + stringWidth(line, font, size) > FOOTER_MAX_X:
             size -= 0.5
             if tx + stringWidth(line, font, size) > FOOTER_MAX_X:
                 issues.append("alt yazı taştı")
+        width = stringWidth(line, font, size)
         c.setFont(font, size)
         c.drawString(llx + tx, lly + y, line)
-        end = max(end, tx + stringWidth(line, font, size))
+        if style == "url":
+            c.setLineWidth(URL_UNDERLINE_W)
+            c.line(llx + tx, lly + y - URL_UNDERLINE_GAP, llx + tx + width, lly + y - URL_UNDERLINE_GAP)
+        end = max(end, tx + width)
     qr = str(brand.get("CRMC_QR_URL") or "").strip()
     if qr:
         qx = end + FOOTER_GAP
@@ -972,8 +1003,11 @@ def build_pdfs(blocks: list[Block], slips_by_package: dict[str, bytes], run_id: 
 
     brand = load_branding() if branding is None else branding
     logo = _logo_reader(brand.get("CRMC_LOGO_PATH", "")) if brand.get("CRMC_BRANDING") else None
-    if brand.get("CRMC_BRANDING") and logo is None and warnings_out is not None:
-        warnings_out.append(_warn("logo bulunamadı", detail=str(brand.get("CRMC_LOGO_PATH", ""))))
+    if brand.get("CRMC_BRANDING") and warnings_out is not None:
+        if logo is None:
+            warnings_out.append(_warn("logo bulunamadı", detail=str(brand.get("CRMC_LOGO_PATH", ""))))
+        if _footer_font(str(brand.get("CRMC_FOOTER_FONT") or "")) is None:
+            warnings_out.append(_warn("yazı fontu bulunamadı", detail=str(brand.get("CRMC_FOOTER_FONT", ""))))
 
     blocks = sort_blocks(blocks)
     readers = {pid: PdfReader(io.BytesIO(data)) for pid, data in slips_by_package.items()}

@@ -155,8 +155,9 @@ Streamlit, Render/Railway free tier, Google Sheets API (gspread), Python watchdo
   "(QTY:" sonraki satırla birleştirilir; QTY içerip okunamayan satır "Okunamayan SKU satırı" uyarısı.
   Adet>1 blok: tabloda "Adet>1" sütunu, damga sonunda " · ADET crmc2471 x4", özet sayfasında sayısı.
 - Markalama (varsayılan kapalı): data/crmc_branding.json (sekmedeki "Markalama" bölümünden; aynı anahtarlar
-  .env'de de verilebilir: CRMC_BRANDING, CRMC_LOGO_PATH, CRMC_FOOTER_LINE1/2, CRMC_FOOTER_URL, CRMC_QR_URL).
-  Sol alta logo (data/brand/, gitignore'lu) + 3 satır yazı; sayfa içeriği kaydırılmaz. Sol içerik en alta kadar
+  .env'de de verilebilir: CRMC_BRANDING, CRMC_LOGO_PATH, CRMC_FOOTER_FONT, CRMC_FOOTER_LINE1/2, CRMC_FOOTER_URL,
+  CRMC_QR_URL). Sol alta logo + 2 satır el yazısı (Monotype Corsiva Bold 12.5) + site adı (kalın 11, altı çizili);
+  logo ve font data/brand/ altında (gitignore'lu, font yoksa kalın Arial + uyarı); sayfa içeriği kaydırılmaz. Sol içerik en alta kadar
   doluysa o sayfaya basılmaz ("alt marka sığmadı" uyarısı). Label altındaki tam genişlik ince çizgi markalamadan
   bağımsız her zaman beyazla kapatılır (damgaya değiyordu). Logo katmanı bir kez üretilip tüm sayfalarda paylaşılır.
 - Testler: python3 -m unittest tests.test_crmc_packages (sentetik PDF'ler, tests/crmc_fixtures.py).
