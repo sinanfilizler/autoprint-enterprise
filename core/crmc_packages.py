@@ -24,6 +24,8 @@ DEFAULT_INBOX = "/Volumes/CRMC_Inbox"
 DEFAULT_PREFIXES = "crm,acry"
 PRINTED_FILE = Path(__file__).parent.parent / "data" / "crmc_printed.json"
 SHAPES_FILE = Path(__file__).parent.parent / "data" / "crmc_shapes.json"   # elle atanan SKU şekilleri
+BRANDING_FILE = Path(__file__).parent.parent / "data" / "crmc_branding.json"   # markalama ayarları (sekmeden)
+DEFAULT_LOGO = Path(__file__).parent.parent / "data" / "brand" / "ornament-village-logo.png"
 
 SKIP_SUFFIXES = (".crdownload", ".tmp", ".part")
 MIN_AGE_SEC = 10            # son 10 sn'de değişen ZIP henüz yazılıyor olabilir
@@ -627,21 +629,199 @@ def stamp_text(run_id: str, num: int, page_no: int, block: Block) -> str:
     return text
 
 
-def _stamp_overlay(text: str, llx: float, lly: float, urx: float, ury: float):
+# ── Sayfa geometrisi, damga ve markalama ─────────────────────────────────────
+# pdfplumber koordinatları (top/bottom üstten); çizim reportlab'da alttan (y = H - top).
+
+STAMP_SIZE, STAMP_MIN_SIZE = 13.0, 6.0
+STAMP_GAP = 17.0                 # label alt kenarından damga taban çizgisine
+STAMP_MIN_Y = 9.0                # damganın sayfa altından en az boşluğu
+CONT_STAMP_X, CONT_STAMP_Y = 752.0, 12.0   # label'sız devam sayfası: sağ alt
+STAMP_LEFT_LIMIT = 405.0         # damga bunun soluna taşmasın (sol taraf ürün/marka alanı)
+LEFT_X1 = 400.0                  # çakışma kontrolünde "sol taraf"
+LOGO_X, LOGO_Y, LOGO_H = 8.0, 10.0, 44.0
+FOOTER_GAP, FOOTER_SIZE, FOOTER_MAX_X = 12.0, 9.5, 395.0
+FOOTER_ROWS = (("CRMC_FOOTER_LINE1", 38.0, True), ("CRMC_FOOTER_LINE2", 26.0, True), ("CRMC_FOOTER_URL", 13.0, False))
+COLLIDE_MARGIN = 18.0
+RULE_MAX_THICK, RULE_PAD = 4.0, 2.0
+QR_SIZE = 44.0
+
+BRANDING_DEFAULTS = {
+    "CRMC_BRANDING": False,
+    "CRMC_LOGO_PATH": str(DEFAULT_LOGO),
+    "CRMC_FOOTER_LINE1": "Made with love, just for you.",
+    "CRMC_FOOTER_LINE2": "Wishing you a joyful holiday season!",
+    "CRMC_FOOTER_URL": "www.ornamentvillage.com",
+    "CRMC_QR_URL": "",
+}
+
+
+def load_branding(path: Path | None = None) -> dict:
+    """Varsayılanlar < .env (aynı anahtar adları) < data/crmc_branding.json (sekmeden kaydedilen)."""
+    cfg = dict(BRANDING_DEFAULTS)
+    for k in cfg:
+        if os.getenv(k) is not None:
+            cfg[k] = os.getenv(k)
+    p = path or BRANDING_FILE
+    if p.exists():
+        try:
+            cfg.update({k: v for k, v in json.loads(p.read_text(encoding="utf-8")).items() if k in cfg})
+        except (OSError, ValueError):
+            pass
+    cfg["CRMC_BRANDING"] = str(cfg["CRMC_BRANDING"]).strip().lower() in ("1", "true", "yes", "on")
+    return cfg
+
+
+def save_branding(cfg: dict, path: Path | None = None) -> None:
+    p = path or BRANDING_FILE
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps({k: cfg.get(k, v) for k, v in BRANDING_DEFAULTS.items()},
+                              ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp.replace(p)
+
+
+@dataclass
+class PageGeom:
+    width: float
+    height: float
+    label: tuple | None = None   # (x0, top, x1, bottom)
+    left_bottom: float = 0.0     # sol taraftaki (x1 < 400) en alt kelime/görsel
+    rule: tuple | None = None    # label altındaki tam genişlik ince çizgi bandı (x0, top, x1, bottom)
+
+
+def page_geometry(page) -> PageGeom:
+    """pdfplumber sayfasından label kutusu, sol içerik alt sınırı ve label altı çizgi."""
+    w, h = float(page.width), float(page.height)
+    g = PageGeom(w, h)
+    labels = [im for im in page.images
+              if float(im["x0"]) >= w / 2 - 20 and float(im["x1"]) - float(im["x0"]) >= w * 0.25]
+    if labels:
+        g.label = (min(float(i["x0"]) for i in labels), min(float(i["top"]) for i in labels),
+                   max(float(i["x1"]) for i in labels), max(float(i["bottom"]) for i in labels))
+    left = [float(o["bottom"]) for o in page.extract_words() + list(page.images) if float(o["x1"]) < LEFT_X1]
+    g.left_bottom = max(left, default=0.0)
+    if g.label:
+        rules = [c for c in list(page.curves) + list(page.lines)
+                 if float(c["x0"]) <= 10 and float(c["x1"]) >= w - 10
+                 and float(c["bottom"]) - float(c["top"]) < RULE_MAX_THICK
+                 and float(c["top"]) >= g.label[3]]
+        if rules:
+            g.rule = (min(float(c["x0"]) for c in rules) - RULE_PAD, min(float(c["top"]) for c in rules) - RULE_PAD,
+                      max(float(c["x1"]) for c in rules) + RULE_PAD, max(float(c["bottom"]) for c in rules) + RULE_PAD)
+    return g
+
+
+def stamp_position(g: PageGeom | None) -> tuple[float, float]:
+    """Damganın sağ kenar x'i ve taban çizgisi y'si (alttan). Label varsa label'ın sağ altı."""
+    if g is None or g.label is None:
+        return CONT_STAMP_X, CONT_STAMP_Y
+    y = g.height - (g.label[3] + STAMP_GAP)
+    return g.label[2], min(max(y, STAMP_MIN_Y), g.height - STAMP_SIZE)
+
+
+def brand_fits(g: PageGeom) -> bool:
+    return g.left_bottom <= g.height - LOGO_H - COLLIDE_MARGIN
+
+
+LOGO_DPI = 300                   # logo her sayfaya gömülür; baskı çözünürlüğüne küçültülür (PDF boyutu)
+
+
+def _logo_reader(path: str):
+    from PIL import Image
+    from reportlab.lib.utils import ImageReader
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with Image.open(path) as im:
+            im = im.convert("RGBA")
+            h = round(LOGO_H / 72 * LOGO_DPI)
+            if im.height > h:
+                im = im.resize((round(im.width * h / im.height), h), Image.LANCZOS)
+            return ImageReader(im)
+    except Exception:
+        return None
+
+
+def _page_overlay(text: str, g: PageGeom | None, box: tuple):
+    """Sayfaya özel katman: label altı çizgi kapatma + damga (markalamadan bağımsız)."""
     from pypdf import PdfReader
     from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.pdfgen import canvas
+
+    llx, lly, urx, ury = box
+    bold = _font()[1]
     buf = io.BytesIO()
     c = canvas.Canvas(buf, pagesize=(urx, ury))
-    # Uzun MIX damgası sayfa genişliğine sığsın diye küçülür (en az 5.5pt)
-    size, room = 8.0, (urx - llx) - 28
-    while size > 5.5 and stringWidth(_t(text), _font()[0], size) > room:
+
+    if g is not None and g.rule:   # label altındaki ince çizgi her zaman beyazla kapatılır (damgaya değiyordu)
+        x0, top, x1, bottom = g.rule
+        c.setFillColorRGB(1, 1, 1)
+        c.rect(llx + x0, lly + g.height - bottom, x1 - x0, bottom - top, stroke=0, fill=1)
+
+    right, y = stamp_position(g)
+    stamp = _t(text)
+    size = STAMP_SIZE
+    while size > STAMP_MIN_SIZE and right - stringWidth(stamp, bold, size) < STAMP_LEFT_LIMIT:
         size -= 0.5
-    c.setFont(_font()[0], size)
-    c.setFillGray(0.25)
-    c.drawString(llx + 14, lly + 8, _t(text))
+    c.setFont(bold, size)
+    c.setFillGray(0)
+    c.drawRightString(llx + right, lly + y, stamp)
     c.save()
     return PdfReader(io.BytesIO(buf.getvalue())).pages[0]
+
+
+def _brand_overlay(brand: dict, logo, box: tuple):
+    """Sol alt logo + yazı katmanı ve sorunları. Her sayfada aynı olduğu için bir kez üretilir;
+    aynı nesne birleştirildiğinden logo PDF'e tek kez gömülür."""
+    from pypdf import PdfReader
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    from reportlab.pdfgen import canvas
+
+    llx, lly, urx, ury = box
+    reg, bold, _ = _font()
+    issues: list[str] = []
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(urx, ury))
+    tx = LOGO_X
+    if logo is not None:
+        iw, ih = logo.getSize()
+        lw = LOGO_H * iw / ih
+        c.drawImage(logo, llx + LOGO_X, lly + LOGO_Y, width=lw, height=LOGO_H, mask="auto")
+        tx = LOGO_X + lw + FOOTER_GAP
+    c.setFillGray(0)
+    end = tx
+    for key, y, is_bold in FOOTER_ROWS:
+        line = _t(str(brand.get(key) or "").strip())
+        if not line:
+            continue
+        font, size = (bold if is_bold else reg), FOOTER_SIZE
+        if tx + stringWidth(line, font, size) > FOOTER_MAX_X:
+            size -= 0.5
+            if tx + stringWidth(line, font, size) > FOOTER_MAX_X:
+                issues.append("alt yazı taştı")
+        c.setFont(font, size)
+        c.drawString(llx + tx, lly + y, line)
+        end = max(end, tx + stringWidth(line, font, size))
+    qr = str(brand.get("CRMC_QR_URL") or "").strip()
+    if qr:
+        qx = end + FOOTER_GAP
+        if qx + QR_SIZE > STAMP_LEFT_LIMIT:
+            issues.append("QR sığmadı")
+        else:
+            _draw_qr(c, qr, llx + qx, lly + LOGO_Y, QR_SIZE)
+    c.save()
+    return PdfReader(io.BytesIO(buf.getvalue())).pages[0], issues
+
+
+def _draw_qr(c, data: str, x: float, y: float, size: float) -> None:
+    from reportlab.graphics import renderPDF
+    from reportlab.graphics.barcode.qr import QrCodeWidget
+    from reportlab.graphics.shapes import Drawing
+    w = QrCodeWidget(data)
+    bx0, by0, bx1, by1 = w.getBounds()
+    d = Drawing(size, size, transform=[size / (bx1 - bx0), 0, 0, size / (by1 - by0), 0, 0])
+    d.add(w)
+    renderPDF.draw(d, c, x, y)
 
 
 def summary_rows(blocks: list[Block]) -> list[dict]:
@@ -748,46 +928,98 @@ def _divider_page(run_id: str, count: int) -> bytes:
     return buf.getvalue()
 
 
+def _render_block_pages(w, b: Block, num: int, run_id: str, src, plumber, brand: dict | None, logo,
+                        warnings_out: list | None, max_pages: int | None = None,
+                        brand_cache: dict | None = None) -> None:
+    on = bool(brand and brand.get("CRMC_BRANDING"))
+    cache = {} if brand_cache is None else brand_cache
+    for j, pidx in enumerate(b.pages[:max_pages], 1):
+        page = w.add_page(src.pages[pidx])
+        rotated = bool(page.get("/Rotate"))
+        if rotated:
+            page.transfer_rotation_to_content()
+        mb = page.mediabox
+        box = (float(mb.left), float(mb.bottom), float(mb.right), float(mb.top))
+        # Döndürülmüş sayfada pdfplumber koordinatları tutmaz: sağ alt damga, markalama yok
+        g = None if rotated or plumber is None else page_geometry(plumber.pages[pidx])
+        issues: list[str] = []
+        page.merge_page(_page_overlay(stamp_text(run_id, num, j, b), g, box))
+        if on and g is not None:
+            if not brand_fits(g):
+                issues.append("alt marka sığmadı")
+            else:
+                if box not in cache:
+                    cache[box] = _brand_overlay(brand, logo, box)
+                overlay, brand_issues = cache[box]
+                page.merge_page(overlay)
+                issues += brand_issues
+        if warnings_out is not None:
+            for kind in issues:
+                warnings_out.append(_warn(kind, b.package_id, b.order_id, f"#{num:03d} sayfa {j}/{b.page_count}"))
+
+
 def build_pdfs(blocks: list[Block], slips_by_package: dict[str, bytes], run_id: str,
                warn_counts: dict[str, int] | None = None,
-               per_file: int = BLOCKS_PER_FILE, scope_label: str = "") -> list[tuple[str, bytes]]:
+               per_file: int = BLOCKS_PER_FILE, scope_label: str = "",
+               branding: dict | None = None, warnings_out: list | None = None) -> list[tuple[str, bytes]]:
     """
     Sıralı bloklardan damgalı PDF'ler üretir (bellekte). İlk dosyanın başında özet sayfası,
     'diğer' bölümünün önünde ayraç sayfası. Dönüş: [(dosya_adı, bytes), ...]
+    branding None ise data/crmc_branding.json okunur; markalama uyarıları warnings_out'a eklenir.
     """
+    import pdfplumber
     from pypdf import PdfReader, PdfWriter
+
+    brand = load_branding() if branding is None else branding
+    logo = _logo_reader(brand.get("CRMC_LOGO_PATH", "")) if brand.get("CRMC_BRANDING") else None
+    if brand.get("CRMC_BRANDING") and logo is None and warnings_out is not None:
+        warnings_out.append(_warn("logo bulunamadı", detail=str(brand.get("CRMC_LOGO_PATH", ""))))
 
     blocks = sort_blocks(blocks)
     readers = {pid: PdfReader(io.BytesIO(data)) for pid, data in slips_by_package.items()}
+    plumbers = {pid: pdfplumber.open(io.BytesIO(data)) for pid, data in slips_by_package.items()}
     chunks = [blocks[i:i + per_file] for i in range(0, len(blocks), per_file)] or [[]]
     n_others = sum(1 for b in blocks if b.is_other)
     out = []
     num = 0
     divider_done = False
+    brand_cache: dict = {}
 
-    for ci, chunk in enumerate(chunks, 1):
-        w = PdfWriter()
-        if ci == 1:
-            for pg in PdfReader(io.BytesIO(_summary_pages(blocks, run_id, warn_counts or {}, len(chunks), scope_label))).pages:
-                w.add_page(pg)
-        for b in chunk:
-            num += 1
-            if b.is_other and not divider_done:
-                w.add_page(PdfReader(io.BytesIO(_divider_page(run_id, n_others))).pages[0])
-                divider_done = True
-            src = readers[b.package_id]
-            for j, pidx in enumerate(b.pages, 1):
-                page = w.add_page(src.pages[pidx])
-                if page.get("/Rotate"):
-                    page.transfer_rotation_to_content()
-                box = page.mediabox
-                text = stamp_text(run_id, num, j, b)
-                page.merge_page(_stamp_overlay(text, float(box.left), float(box.bottom),
-                                               float(box.right), float(box.top)))
-        buf = io.BytesIO()
-        w.write(buf)
-        out.append((f"CRMC_{run_id}_{ci:03d}.pdf", buf.getvalue()))
+    try:
+        for ci, chunk in enumerate(chunks, 1):
+            w = PdfWriter()
+            if ci == 1:
+                for pg in PdfReader(io.BytesIO(_summary_pages(blocks, run_id, warn_counts or {}, len(chunks), scope_label))).pages:
+                    w.add_page(pg)
+            for b in chunk:
+                num += 1
+                if b.is_other and not divider_done:
+                    w.add_page(PdfReader(io.BytesIO(_divider_page(run_id, n_others))).pages[0])
+                    divider_done = True
+                _render_block_pages(w, b, num, run_id, readers[b.package_id], plumbers.get(b.package_id),
+                                    brand, logo, warnings_out, brand_cache=brand_cache)
+            buf = io.BytesIO()
+            w.write(buf)
+            out.append((f"CRMC_{run_id}_{ci:03d}.pdf", buf.getvalue()))
+    finally:
+        for pl in plumbers.values():
+            pl.close()
     return out
+
+
+def preview_page(block: Block, slips: bytes, branding: dict, run_id: str = "ÖNİZLEME",
+                 num: int = 1) -> tuple[bytes, list[dict]]:
+    """Bir bloğun ilk sayfasını damga + markalama ile tek sayfalık PDF olarak döner."""
+    import pdfplumber
+    from pypdf import PdfReader, PdfWriter
+    warns: list[dict] = []
+    logo = _logo_reader(branding.get("CRMC_LOGO_PATH", "")) if branding.get("CRMC_BRANDING") else None
+    w = PdfWriter()
+    with pdfplumber.open(io.BytesIO(slips)) as pl:
+        _render_block_pages(w, block, num, run_id, PdfReader(io.BytesIO(slips)), pl, branding, logo, warns, max_pages=1)
+    buf = io.BytesIO()
+    w.write(buf)
+    return buf.getvalue(), warns
 
 
 def new_run_id() -> str:

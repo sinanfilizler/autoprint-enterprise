@@ -6,6 +6,7 @@ Inbox'taki workstation ZIP'lerini tarar, basılmamış blokları listeler, SKU'y
 damgalı PDF üretir. Inbox'a yazmaz; Illustrator'ı ve Google Sheets'i tetiklemez.
 """
 
+import os
 from collections import Counter
 from datetime import date
 
@@ -139,21 +140,32 @@ def render_crmc_package(sc) -> None:
     st.markdown(f"**Bloklar** (# = PDF sırası, — = bu kapsamda PDF'e girmez; {len(selected)}/{len(candidates)} blok)")
     st.dataframe(_block_rows(candidates, selected, printed), use_container_width=True, hide_index=True)
 
+    slips = {p.package_id: p.slips for p in res.packages if p.package_id in shown_pkgs}
+    branding = _render_branding(cp.sort_blocks(selected), slips)
+
     if st.button("📄 PDF Oluştur", type="primary", key="crmc_build", disabled=not selected):
         run_id = cp.new_run_id()
-        slips = {p.package_id: p.slips for p in res.packages if p.package_id in shown_pkgs}
+        build_warns: list[dict] = []
         with st.spinner("PDF hazırlanıyor..."):
             files = cp.build_pdfs(selected, slips, run_id, dict(Counter(w["tür"] for w in warnings)),
-                                  scope_label=cp.SCOPES[scope] if index is not None else "")
+                                  scope_label=cp.SCOPES[scope] if index is not None else "",
+                                  branding=branding, warnings_out=build_warns)
         # "Basıldı" işareti sadece bu PDF'e giren bloklar için
         st.session_state["crmc_outputs"] = {
             "run_id": run_id, "files": files, "keys": [b.key for b in selected], "scope": cp.SCOPES[scope],
+            "warnings": build_warns,
         }
 
     out = st.session_state.get("crmc_outputs")
     if out:
         st.success(f"Çalıştırma {out['run_id']} ({out.get('scope', 'Hepsi')}): "
                    f"{len(out['keys'])} blok, {len(out['files'])} dosya.")
+        if out.get("warnings"):
+            cnt = Counter(w["tür"] for w in out["warnings"])
+            st.warning("Markalama: " + ", ".join(f"{k} {v} sayfa" if k != "logo bulunamadı" else k
+                                                 for k, v in cnt.items()))
+            with st.expander(f"Markalama uyarıları ({len(out['warnings'])})"):
+                st.dataframe(pd.DataFrame(out["warnings"]), use_container_width=True, hide_index=True)
         for name, data in out["files"]:
             st.download_button(f"⬇️ {name}", data, file_name=name, mime="application/pdf",
                                key=f"crmc_dl_{name}")
@@ -200,3 +212,49 @@ def _render_shape_sources(candidates, sku_shapes) -> None:
                         manual[sku] = val
                 cp.save_manual_shapes(manual)
                 st.rerun()
+
+
+def _render_branding(selected, slips) -> dict:
+    """Markalama ayarları (data/crmc_branding.json) + ilk bloğun ilk sayfası önizlemesi."""
+    cfg = cp.load_branding()
+    with st.expander("🎨 Markalama " + ("(açık)" if cfg["CRMC_BRANDING"] else "(kapalı)")):
+        st.caption("Sol alta logo ve 3 satır yazı basılır; sayfa içeriği kaydırılmaz. "
+                   "Sol taraf en alta kadar doluysa o sayfaya basılmaz ve uyarı verilir. "
+                   "Label altındaki ince çizgi her durumda kaldırılır.")
+        with st.form("crmc_brand_form"):
+            on = st.toggle("Markalama açık", value=cfg["CRMC_BRANDING"])
+            logo = st.text_input("Logo yolu (şeffaf PNG)", value=cfg["CRMC_LOGO_PATH"])
+            l1 = st.text_input("1. satır (kalın, boş = basılmaz)", value=cfg["CRMC_FOOTER_LINE1"])
+            l2 = st.text_input("2. satır (kalın, boş = basılmaz)", value=cfg["CRMC_FOOTER_LINE2"])
+            url = st.text_input("Site adresi (boş = basılmaz)", value=cfg["CRMC_FOOTER_URL"])
+            qr = st.text_input("QR adresi (isteğe bağlı, boş = QR yok)", value=cfg["CRMC_QR_URL"])
+            if st.form_submit_button("💾 Markalamayı kaydet"):
+                cfg.update({"CRMC_BRANDING": on, "CRMC_LOGO_PATH": logo.strip(), "CRMC_FOOTER_LINE1": l1,
+                            "CRMC_FOOTER_LINE2": l2, "CRMC_FOOTER_URL": url, "CRMC_QR_URL": qr.strip()})
+                cp.save_branding(cfg)
+                st.rerun()
+        if cfg["CRMC_BRANDING"] and not os.path.exists(cfg["CRMC_LOGO_PATH"]):
+            st.error(f"Logo bulunamadı: {cfg['CRMC_LOGO_PATH']}")
+        if selected and st.checkbox("Önizlemeyi göster (ilk bloğun ilk sayfası)", key="crmc_brand_preview"):
+            b = selected[0]
+            try:
+                pdf, warns = cp.preview_page(b, slips[b.package_id], cfg)
+                png = _pdf_png(pdf)
+                if png:
+                    st.image(png, use_container_width=True)
+                for w in warns:
+                    st.warning(f"Bu sayfada: {w['tür']}")
+            except Exception as e:
+                st.error(f"Önizleme üretilemedi: {e}")
+    return cfg
+
+
+def _pdf_png(pdf: bytes, dpi: int = 110) -> bytes | None:
+    import io
+    try:
+        import pypdfium2 as pdfium
+        buf = io.BytesIO()
+        pdfium.PdfDocument(pdf)[0].render(scale=dpi / 72).to_pil().save(buf, "PNG")
+        return buf.getvalue()
+    except Exception:
+        return None

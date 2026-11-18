@@ -24,6 +24,16 @@ def parse(pages):
     return cp.parse_slips(slips_pdf(pages), "pkg", "pkg.zip")
 
 
+_BRAND_TMP = tempfile.TemporaryDirectory()
+
+
+def setUpModule():
+    # Testler gerçek data/crmc_branding.json ve .env markalama ayarından etkilenmesin (varsayılan: kapalı)
+    cp.BRANDING_FILE = Path(_BRAND_TMP.name) / "crmc_branding.json"
+    for k in cp.BRANDING_DEFAULTS:
+        os.environ.pop(k, None)
+
+
 class ParseTests(unittest.TestCase):
     def test_single_labeled_block(self):
         blocks, warns = parse([page(OID[0], item("crmc1246", 2, fields={"NAME": "Emily", "YEAR": "2024"}))])
@@ -501,6 +511,230 @@ class ShapeTests(unittest.TestCase):
             self.assertEqual(cp.load_manual_shapes(pf), {})
             cp.save_manual_shapes({"ACRY1414": "ROUND", "acry9": "SNOWGLOBE", "x": "BAD"}, pf)
             self.assertEqual(cp.load_manual_shapes(pf), {"acry1414": "ROUND", "acry9": "SNOWGLOBE"})
+
+
+# ── Damga konumu ve markalama ─────────────────────────────────────────────────
+
+LABEL_BOX = (411, 62, 751, 562)      # fixture label'ı (x0, top, x1, bottom), pdfplumber koordinatı
+RULE_TOP = 570                       # label altındaki tam genişlik çizgi
+SEPARATORS = (150, 300)              # soldaki ürün ayırıcı çizgileri (top)
+
+
+def _logo_png(path):
+    from PIL import Image
+    Image.new("RGBA", (2000, 789), (160, 20, 30, 255)).save(path)
+    return str(path)
+
+
+def _branded_slips(fill_left_to_bottom=False, rule=True, label=True):
+    """Gerçek slips düzenine benzer tek sayfa: sol metin + ayırıcılar, sağda label, altta ince çizgi."""
+    from reportlab.lib.utils import ImageReader
+    from reportlab.pdfgen import canvas
+    from tests.crmc_fixtures import PAGE, _LABEL
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=PAGE)
+    H = PAGE[1]
+    lines = ["Test Customer", f"Order ID: {OID[0]}", ""] + item("crmc5")
+    if fill_left_to_bottom:
+        lines += [f"filler line {i}" for i in range(34)]
+    y = 570
+    c.setFont("Helvetica", 10)
+    for ln in lines:
+        if ln:
+            c.drawString(30, y, ln)
+        y -= 14 if ln else 10
+    c.setLineWidth(0.6)
+    for top in SEPARATORS:
+        c.line(8, H - top, 353, H - top)
+    if label:
+        c.drawImage(ImageReader(io.BytesIO(_LABEL.getvalue())), 411, 50, width=340, height=500)
+    if rule:
+        c.line(5, H - RULE_TOP, 787, H - RULE_TOP)
+    c.showPage()
+    c.save()
+    return buf.getvalue()
+
+
+class StampBrandTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.on = dict(cp.BRANDING_DEFAULTS, CRMC_BRANDING=True,
+                       CRMC_LOGO_PATH=_logo_png(Path(self.tmp.name) / "logo.png"))
+        self.off = dict(cp.BRANDING_DEFAULTS)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _build(self, slips, brand, warns=None):
+        blocks, _ = cp.parse_slips(slips, "pkg", "pkg.zip")
+        files = cp.build_pdfs(blocks, {"pkg": slips}, "R1", branding=brand, warnings_out=warns)
+        return files[0][1]
+
+    def _page(self, data, i=1):
+        import pdfplumber
+        pdf = pdfplumber.open(io.BytesIO(data))
+        self.addCleanup(pdf.close)
+        return pdf.pages[i]
+
+    def _stamp_words(self, pg):
+        return [w for w in pg.extract_words() if w["text"] == "R1"]
+
+    def _pixel(self, data, x, top, i=1):
+        import pypdfium2 as pdfium
+        img = pdfium.PdfDocument(data)[i].render(scale=2).to_pil().convert("L")
+        return img.getpixel((int(x * 2), int(top * 2)))
+
+    def test_stamp_below_label_right_aligned(self):
+        pg = self._page(self._build(_branded_slips(), self.off))
+        words = pg.extract_words()
+        (r1,) = self._stamp_words(pg)
+        line = [w for w in words if abs(w["bottom"] - r1["bottom"]) < 1]
+        self.assertAlmostEqual(max(w["x1"] for w in line), LABEL_BOX[2], delta=1.5)
+        self.assertGreater(r1["top"], LABEL_BOX[3])                  # label'ın altında
+        self.assertLess(r1["bottom"], 612 - cp.STAMP_MIN_Y)          # sayfadan taşmıyor
+        self.assertAlmostEqual(r1["bottom"] - r1["top"], 13, delta=2)  # 13 pt
+
+    def test_stamp_position_math(self):
+        g = cp.PageGeom(792, 612, label=LABEL_BOX)
+        self.assertEqual(cp.stamp_position(g), (751, 612 - (562 + 17)))
+        g = cp.PageGeom(792, 612, label=(411, 10, 751, 600))         # çok aşağı inen label
+        self.assertEqual(cp.stamp_position(g)[1], cp.STAMP_MIN_Y)
+        self.assertEqual(cp.stamp_position(cp.PageGeom(792, 612)), (752, 12))
+        self.assertEqual(cp.stamp_position(None), (752, 12))
+
+    def test_stamp_on_labelless_page_bottom_right(self):
+        pages = [page(OID[2], item("crmc1") + item("crmc2")), page(OID[2], item("crmc3"), label=False)]
+        slips = slips_pdf(pages)
+        blocks, _ = cp.parse_slips(slips, "pkg", "pkg.zip")
+        data = cp.build_pdfs(blocks, {"pkg": slips}, "R1", branding=self.off)[0][1]
+        pg = self._page(data, 2)
+        (r1,) = self._stamp_words(pg)
+        line = [w for w in pg.extract_words() if abs(w["bottom"] - r1["bottom"]) < 1]
+        self.assertAlmostEqual(max(w["x1"] for w in line), 752, delta=1.5)
+        self.assertGreater(r1["bottom"], 612 - 12 - 2)
+        self.assertIn("2/2", pg.extract_text())
+
+    def test_no_stamp_bottom_left(self):
+        for brand in (self.on, self.off):
+            pg = self._page(self._build(_branded_slips(), brand))
+            self.assertTrue(all(w["x0"] > 400 for w in self._stamp_words(pg)))
+
+    def test_branding_drawn_when_fits(self):
+        warns = []
+        data = self._build(_branded_slips(), self.on, warns)
+        pg = self._page(data)
+        text = pg.extract_text()
+        self.assertIn("Made with love, just for you.", text)
+        self.assertIn("Wishing you a joyful holiday season!", text)
+        self.assertIn("www.ornamentvillage.com", text)
+        logos = [im for im in pg.images if im["x0"] < 20]
+        self.assertEqual(len(logos), 1)
+        self.assertAlmostEqual(logos[0]["bottom"] - logos[0]["top"], 44, delta=0.5)
+        self.assertAlmostEqual(logos[0]["x1"] - logos[0]["x0"], 44 * 2000 / 789, delta=0.5)
+        self.assertEqual(warns, [])
+
+    def test_branding_skipped_on_collision(self):
+        warns = []
+        data = self._build(_branded_slips(fill_left_to_bottom=True), self.on, warns)
+        pg = self._page(data)
+        self.assertNotIn("Made with love", pg.extract_text())
+        self.assertEqual([im for im in pg.images if im["x0"] < 20], [])
+        self.assertEqual([w["tür"] for w in warns], ["alt marka sığmadı"])
+        self.assertTrue(self._stamp_words(pg))                        # damga yine basılır
+
+    def test_brand_fits_threshold(self):
+        limit = 612 - cp.LOGO_H - cp.COLLIDE_MARGIN
+        self.assertTrue(cp.brand_fits(cp.PageGeom(792, 612, left_bottom=limit)))
+        self.assertFalse(cp.brand_fits(cp.PageGeom(792, 612, left_bottom=limit + 0.1)))
+
+    def test_rule_covered_label_and_separators_intact(self):
+        slips = _branded_slips()
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(slips)) as pdf:
+            g = cp.page_geometry(pdf.pages[0])
+        self.assertIsNotNone(g.rule)
+        self.assertGreaterEqual(g.rule[1], LABEL_BOX[3])              # bant label'ın altında
+        self.assertTrue(all(not (g.rule[1] <= t <= g.rule[3]) for t in SEPARATORS))
+        for brand in (self.on, self.off):
+            data = self._build(slips, brand)
+            self.assertGreater(self._pixel(slips, 600, RULE_TOP, 0), 0)    # sanity: orijinal çizgi var
+            self.assertLess(self._pixel(slips, 600, RULE_TOP, 0), 200)
+            self.assertEqual(self._pixel(data, 600, RULE_TOP), 255)         # çizgi kapandı
+            self.assertEqual(self._pixel(data, 200, RULE_TOP), 255)
+            for top in SEPARATORS:                                          # ayırıcılar duruyor
+                self.assertLess(self._pixel(data, 200, top), 200)
+            self.assertLess(self._pixel(data, 600, 300), 245)               # label görseli (gri) duruyor
+            pg = self._page(data)
+            self.assertEqual(len([im for im in pg.images if im["x0"] >= 400]), 1)
+
+    def test_rule_above_label_bottom_not_covered(self):
+        g = None
+        import pdfplumber
+        with pdfplumber.open(io.BytesIO(_branded_slips(label=False))) as pdf:
+            g = cp.page_geometry(pdf.pages[0])
+        self.assertIsNone(g.label)
+        self.assertIsNone(g.rule)                                     # label yoksa çizgiye dokunulmaz
+
+    def test_branding_off_only_stamp(self):
+        slips = _branded_slips()
+        data = self._build(slips, self.off)
+        orig = PdfReader(io.BytesIO(slips)).pages[0].extract_text()
+        out = PdfReader(io.BytesIO(data)).pages[1].extract_text()
+        self.assertIn(orig.strip().splitlines()[0], out)
+        self.assertNotIn("Made with love", out)
+        self.assertNotIn("ornamentvillage", out)
+        pg = self._page(data)
+        self.assertEqual(len(pg.images), 1)                           # sadece label, logo yok
+        added = set(out.split()) - set(orig.split())
+        self.assertTrue(added <= set(cp.stamp_text("R1", 1, 1, cp.parse_slips(slips, "pkg", "pkg.zip")[0][0]).split()))
+
+    def test_empty_footer_line_skipped_and_long_line_warned(self):
+        brand = dict(self.on, CRMC_FOOTER_LINE2="", CRMC_FOOTER_LINE1="X" * 80)
+        warns = []
+        pg = self._page(self._build(_branded_slips(), brand, warns))
+        self.assertNotIn("Wishing you", pg.extract_text())
+        self.assertIn("www.ornamentvillage.com", pg.extract_text())
+        self.assertEqual([w["tür"] for w in warns], ["alt yazı taştı"])
+
+    def test_logo_embedded_once(self):
+        blocks, slips = BuildPdfTests._blocks(None, 3)
+        data = cp.build_pdfs(blocks, slips, "R1", branding=self.on)[0][1]
+        r = PdfReader(io.BytesIO(data))
+        logo_h = round(cp.LOGO_H / 72 * cp.LOGO_DPI)
+        seen = set()
+
+        def walk(res):
+            for x in ((res or {}).get("/XObject") or {}).values():
+                obj = x.get_object()
+                if obj.get("/Subtype") == "/Image" and obj.get("/Height") == logo_h:
+                    seen.add(x.idnum)
+                walk(obj.get("/Resources"))
+        for pg in r.pages[1:]:
+            walk(pg.get("/Resources"))
+        self.assertEqual(len(seen), 1)                               # 3 sayfa, tek logo nesnesi
+
+    def test_missing_logo_warns(self):
+        warns = []
+        self._build(_branded_slips(), dict(self.on, CRMC_LOGO_PATH="/yok/logo.png"), warns)
+        self.assertIn("logo bulunamadı", [w["tür"] for w in warns])
+
+    def test_branding_settings_roundtrip_default_off(self):
+        pf = Path(self.tmp.name) / "b.json"
+        self.assertFalse(cp.load_branding(pf)["CRMC_BRANDING"])
+        cp.save_branding(dict(cp.BRANDING_DEFAULTS, CRMC_BRANDING=True, CRMC_FOOTER_URL="example.com"), pf)
+        cfg = cp.load_branding(pf)
+        self.assertTrue(cfg["CRMC_BRANDING"])
+        self.assertEqual(cfg["CRMC_FOOTER_URL"], "example.com")
+
+    def test_preview_first_page(self):
+        pages = [page(OID[2], item("crmc1") + item("crmc2")), page(OID[2], item("crmc3"), label=False)]
+        slips = slips_pdf(pages)
+        blocks, _ = cp.parse_slips(slips, "pkg", "pkg.zip")
+        pdf, warns = cp.preview_page(blocks[0], slips, self.on)
+        r = PdfReader(io.BytesIO(pdf))
+        self.assertEqual(len(r.pages), 1)
+        self.assertIn("1/2", r.pages[0].extract_text())
+        self.assertIn("Made with love", r.pages[0].extract_text())
 
 
 if __name__ == "__main__":

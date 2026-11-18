@@ -134,8 +134,8 @@ Streamlit, Render/Railway free tier, Google Sheets API (gspread), Python watchdo
 - SKU önekleri (.env: CRMC_SKU_PREFIXES, varsayılan crm,acry): paket en az bir listedeki SKU
   içeriyorsa işlenir. Listede olmayan SKU'lu bloklar PDF'in sonunda "DİĞER SKU'LU BLOKLAR"
   bölümüne gider.
-- "CRMC Paket" sekmesi sadece local Streamlit'te çalışır, PDF'i SKU'ya göre sıralar, sayfaların sol
-  altına sıra damgası basar. Kullanıcı baskı sheet'leriyle elle eşler. Gerçek müşteri ZIP'leri
+- "CRMC Paket" sekmesi sadece local Streamlit'te çalışır, PDF'i SKU'ya göre sıralar, sıra damgasını
+  label'ın altına (sağa hizalı, 13 pt kalın; label'sız devam sayfasında sağ alt) basar. Kullanıcı baskı sheet'leriyle elle eşler. Gerçek müşteri ZIP'leri
   git'e eklenmez.
 - Kod: core/crmc_packages.py (tarama, bloklama, sıralama, damgalı PDF), web/crmc_package.py (sekme).
   Sekme sadece IS_LOCAL iken görünür (web/app.py: macOS = local, AUTOPRINT_LOCAL=0/1 ile zorlanır).
@@ -154,6 +154,11 @@ Streamlit, Render/Railway free tier, Google Sheets API (gspread), Python watchdo
   Tek okuyucu parse_item_line (başka yerde QTY regex'i yazma). Sayfa/satır sonunda bölünmüş
   "(QTY:" sonraki satırla birleştirilir; QTY içerip okunamayan satır "Okunamayan SKU satırı" uyarısı.
   Adet>1 blok: tabloda "Adet>1" sütunu, damga sonunda " · ADET crmc2471 x4", özet sayfasında sayısı.
+- Markalama (varsayılan kapalı): data/crmc_branding.json (sekmedeki "Markalama" bölümünden; aynı anahtarlar
+  .env'de de verilebilir: CRMC_BRANDING, CRMC_LOGO_PATH, CRMC_FOOTER_LINE1/2, CRMC_FOOTER_URL, CRMC_QR_URL).
+  Sol alta logo (data/brand/, gitignore'lu) + 3 satır yazı; sayfa içeriği kaydırılmaz. Sol içerik en alta kadar
+  doluysa o sayfaya basılmaz ("alt marka sığmadı" uyarısı). Label altındaki tam genişlik ince çizgi markalamadan
+  bağımsız her zaman beyazla kapatılır (damgaya değiyordu). Logo katmanı bir kez üretilip tüm sayfalarda paylaşılır.
 - Testler: python3 -m unittest tests.test_crmc_packages (sentetik PDF'ler, tests/crmc_fixtures.py).
   Gerçek ZIP'ler için tests/local_samples/ (gitignore'lu) + python3 tests/crmc_smoke.py [--pdf].
 - Kullanıcı Türkçe konuşur; kodda ve arayüzde mevcut İngilizce/Türkçe karışık stile uy.
