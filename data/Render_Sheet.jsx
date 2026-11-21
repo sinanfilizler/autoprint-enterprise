@@ -171,8 +171,13 @@
         if(!o) return;
         
         src.selection=null; 
+        // Gizli parçalar kopyalanmıyordu; grup içinde gizli parça varsa grup dağılıyor, <template> gizlenemiyordu.
+        // Şablon kaydedilmeden kapanır, gizlileri önce silmek güvenli.
+        for(var i=src.pageItems.length-1;i>=0;i--) try{if(src.pageItems[i].hidden)src.pageItems[i].remove();}catch(e){}
         for(var i=0;i<src.pageItems.length;i++) try{if(!src.pageItems[i].hidden && !src.pageItems[i].locked && !src.pageItems[i].guides)src.pageItems[i].selected=true;}catch(e){}
         
+        // Seçim boşsa panodaki eski içerik yapıştırılmasın
+        if(!src.selection || src.selection.length===0) throw new Error("şablondan kopyalanacak parça seçilemedi");
         app.copy(); app.activeDocument=tgt; app.paste();
         var p=tgt.selection; if(p.length===0) return;
         var g=(p.length===1 && p[0].typename==="GroupItem")?p[0]:(app.executeMenuCommand("group"),tgt.selection[0]);
@@ -345,7 +350,8 @@
             var okIds=[]; for(var z=0; z<sheetIds.length; z++) if(!arrayContains(failedIds, sheetIds[z])) okIds.push(sheetIds[z]);
             sheetIds=okIds;
             
-            try{ (function r(c){for(var i=0;i<c.pageItems.length;i++){if(c.pageItems[i].name==="<template>"||c.pageItems[i].name==="<templates>")c.pageItems[i].hidden=true; if(c.pageItems[i].typename==="GroupItem")r(c.pageItems[i]);}})(doc); } catch(e){}
+            // dog_round şablonunda kalıp grubu "templates" adında, isim/yıl kutuları da kenar çizgili: onlar da gizlenir
+            try{ (function r(c){for(var i=0;i<c.pageItems.length;i++){var nm=c.pageItems[i].name; if(nm==="<template>"||nm==="<templates>"||nm==="templates"||/_BOUNDS_\d+$/.test(nm))c.pageItems[i].hidden=true; if(c.pageItems[i].typename==="GroupItem")r(c.pageItems[i]);}})(doc); } catch(e){}
 
             var fNameSheet = "sheet_"+pad(s+1)+"_"+sh+(SAVE_PDF ? ".pdf" : ".ai");
             if (SAVE_PDF) { var catName = categoryFileName(allSheetIds); if (catName) fNameSheet = catName + ".pdf"; }
