@@ -15,7 +15,7 @@ load_dotenv()
 
 from core.order_manager import OrderManager
 from core.parser import AmazonParser, ParseError
-from core.jsx_trigger import JSXTrigger, detect_product_type, resolve_font
+from core.jsx_trigger import JSXTrigger, detect_product_type, illustrator_busy, resolve_font
 from core.parse_utils import parse_uploaded_files, apply_sku_fonts
 from listing_approval import render_listing_approval
 from replacement import render_replacement, _FONT_OPTIONS as REPL_FONT_OPTIONS, _COLOR_OPTIONS as REPL_COLOR_OPTIONS
@@ -290,6 +290,68 @@ def _sheets() -> "SheetsClient | None":
 
 # ── Yardımcı fonksiyonlar ────────────────────────────────────────────────────
 order_mgr = OrderManager()
+LAST_SEND_FILE = Path(__file__).parent.parent / "data" / "last_send.json"
+
+
+def _send_and_record(sc, orders: list[dict], send_pdf: bool) -> dict:
+    """Illustrator'a gönderir ve sonucu hemen Sheets'e (Queue → Log) işler.
+    İçinde Streamlit çağrısı yok: sayfa yenilenir/bağlantı koparsa Streamlit script'i bir
+    sonraki st çağrısında durdurur; Log'a taşıma Illustrator biter bitmez burada yapıldığı
+    için yarım kalmaz. Sonuç ayrıca data/last_send.json'a yazılır (ekranda kaybolursa)."""
+    import json
+    # Font adlarını Illustrator'ın beklediği isme çevir
+    resolved_orders = []
+    for _o in orders:
+        _ro = dict(_o)
+        _pt = detect_product_type(_ro.get("sku", ""))
+        _ro["font_option"] = resolve_font(_pt, _ro.get("font_option", "SERIF"))
+        resolved_orders.append(_ro)
+    # Watchdog'un okuması için lokal orders.json'u da güncelle
+    order_mgr.save_orders(resolved_orders)
+
+    started = datetime.now().isoformat(timespec="seconds")
+    result = JSXTrigger().trigger_batch(resolved_orders, save_pdf=send_pdf)
+    if result["success"]:
+        # JSX'te hata veren siparişler kuyrukta kalır
+        failed = set(result.get("failed_ids") or [])
+        done_orders = [o for o in orders if str(o["order_item_id"]) not in failed]
+        batch_result = sc.mark_processed_batch([str(o["order_item_id"]) for o in done_orders])
+        for order in done_orders:
+            order_mgr.mark_processed(str(order["order_item_id"]), bool(order.get("is_manual", False)))
+        last = {
+            "success": True,
+            "moved": batch_result["moved"],
+            "not_found": batch_result["not_found"],
+            "sheets": result.get("sheets"),
+            "skipped": result.get("skipped", 0),
+            "failed_ids": sorted(failed),
+            "jsx_errors": result.get("jsx_errors", ""),
+            "returncode": result["returncode"],
+            "output": result["output"],
+            "stderr": result["error"],
+        }
+    else:
+        last = {
+            "success": False,
+            "error": result["error"],
+            "returncode": result["returncode"],
+            "output": result["output"],
+            "stderr": result["error"],
+        }
+    try:
+        LAST_SEND_FILE.write_text(json.dumps(
+            dict(last, started_at=started, finished_at=datetime.now().isoformat(timespec="seconds"),
+                 order_count=len(orders)), ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return last
+
+
+def _printed_but_queued(orders: list[dict]) -> list[dict]:
+    """Illustrator'ın basıp processed_orders.txt'e yazdığı ama kuyrukta kalmış (Log'a
+    taşınmamış) siparişler. Manuel siparişler orada kayıtlı olmadığı için listelenmez."""
+    done = order_mgr.get_processed_ids()
+    return [o for o in orders if not o.get("is_manual") and str(o.get("order_item_id", "")) in done]
 
 
 def _orders_to_df(orders: list[dict], font_map: dict | None = None) -> pd.DataFrame:
@@ -410,6 +472,16 @@ if authenticated:
         </div>
     </div>
     """, unsafe_allow_html=True)
+
+if "last_result" not in st.session_state and LAST_SEND_FILE.exists():
+    try:
+        import json as _json
+        _last = _json.loads(LAST_SEND_FILE.read_text(encoding="utf-8"))
+        st.caption(f"Son gönderim ({_last.get('finished_at', '?')}): "
+                   + (f"başarılı, {_last.get('moved', 0)} sipariş Log'a taşındı" if _last.get("success")
+                      else f"başarısız: {_last.get('error', '?')}"))
+    except (OSError, ValueError):
+        pass
 
 if "last_result" in st.session_state:
     r = st.session_state["last_result"]
@@ -697,6 +769,20 @@ with tab_queue:
             st.info("Kuyruk boş.")
         else:
             st.dataframe(_orders_to_df(orders), use_container_width=True)
+            stuck = _printed_but_queued(orders)
+            if stuck:
+                st.warning(
+                    f"⚠️ {len(stuck)} sipariş Illustrator'da basılmış (processed_orders.txt) ama kuyrukta "
+                    "kalmış; önceki gönderimde Log'a taşıma yarım kalmış olabilir. Tekrar gönderilirse "
+                    "Illustrator bunları atlar. SKU'lar: " + ", ".join(sorted({o['sku'] for o in stuck}))
+                )
+                if st.button(f"📥 Bu {len(stuck)} siparişi Log'a taşı", key="move_stuck",
+                             disabled=illustrator_busy()):
+                    with st.spinner("Log'a taşınıyor..."):
+                        r = sc.mark_processed_batch([str(o["order_item_id"]) for o in stuck])
+                    st.session_state.pop("queue_orders", None)
+                    st.success(f"{r['moved']} sipariş Log'a taşındı.")
+                    st.rerun()
             unknown = [o["sku"] for o in orders if detect_product_type(o.get("sku","")) == "unknown"]
             if unknown:
                 st.warning(f"⚠️ Template bulunamayan SKU'lar (işlenmeyecek): {', '.join(set(unknown))}")
@@ -725,59 +811,21 @@ with tab_queue:
             col_send, col_dry = st.columns(2)
 
             with col_send:
-                if st.button("🖨️ Illustrator'a Gönder", type="primary", use_container_width=True):
+                busy = illustrator_busy()
+                if busy:
+                    st.info("⏳ Illustrator önceki gönderimi işliyor. Bitince (Illustrator'daki pencereyi "
+                            "kapatınca) sayfayı yenileyin.")
+                if st.button("🖨️ Illustrator'a Gönder", type="primary", use_container_width=True,
+                             disabled=busy):
                     orders = st.session_state.get("queue_orders", [])
-                    # Font adlarını Illustrator'ın beklediği isme çevir
-                    resolved_orders = []
-                    for _o in orders:
-                        _ro = dict(_o)
-                        _pt = detect_product_type(_ro.get("sku", ""))
-                        _ro["font_option"] = resolve_font(_pt, _ro.get("font_option", "SERIF"))
-                        resolved_orders.append(_ro)
-                    # Watchdog'un okuması için lokal orders.json'u da güncelle
-                    order_mgr.save_orders(resolved_orders)
-
-                    jsx = JSXTrigger()
                     with st.spinner(
-                        f"{len(resolved_orders)} sipariş Illustrator'a gönderiliyor"
+                        f"{len(orders)} sipariş Illustrator'a gönderiliyor"
                         + (" (PDF)..." if send_pdf else "...")
                     ):
-                        result = jsx.trigger_batch(resolved_orders, save_pdf=send_pdf)
+                        st.session_state["last_result"] = _send_and_record(sc, orders, send_pdf)
                     st.session_state["send_pdf_reset"] = True
-
-                    if result["success"]:
-                        # JSX'te hata veren siparişler kuyrukta kalır
-                        failed = set(result.get("failed_ids") or [])
-                        done_orders = [o for o in orders if str(o["order_item_id"]) not in failed]
-                        with st.spinner("Sheets güncelleniyor..."):
-                            item_ids = [str(o["order_item_id"]) for o in done_orders]
-                            batch_result = sc.mark_processed_batch(item_ids)
-                            for order in done_orders:
-                                order_mgr.mark_processed(
-                                    str(order["order_item_id"]),
-                                    bool(order.get("is_manual", False)),
-                                )
-                        st.session_state["last_result"] = {
-                            "success": True,
-                            "moved": batch_result["moved"],
-                            "not_found": batch_result["not_found"],
-                            "sheets": result.get("sheets"),
-                            "skipped": result.get("skipped", 0),
-                            "failed_ids": sorted(failed),
-                            "jsx_errors": result.get("jsx_errors", ""),
-                            "returncode": result["returncode"],
-                            "output": result["output"],
-                            "stderr": result["error"],
-                        }
+                    if st.session_state["last_result"]["success"]:
                         st.session_state.pop("queue_orders", None)
-                    else:
-                        st.session_state["last_result"] = {
-                            "success": False,
-                            "error": result["error"],
-                            "returncode": result["returncode"],
-                            "output": result["output"],
-                            "stderr": result["error"],
-                        }
                     st.rerun()
 
             with col_dry:

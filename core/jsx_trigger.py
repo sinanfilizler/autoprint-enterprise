@@ -49,6 +49,14 @@ LOCK_FILE = Path(
 )
 LOCK_STALE_SECONDS = OSASCRIPT_TIMEOUT + 300
 
+
+def illustrator_busy() -> bool:
+    """Başka bir gönderim Illustrator'ı hâlâ kullanıyor mu (taze lock dosyası var mı)."""
+    try:
+        return time.time() - LOCK_FILE.stat().st_mtime < LOCK_STALE_SECONDS
+    except OSError:
+        return False
+
 # Tek seferlik render seçenekleri (ör. toplu baskıda PDF kaydet). Sadece istenen
 # gönderimde yazılır, iş bitince silinir; yoksa JSX her zamanki gibi .ai kaydeder.
 RENDER_OPTIONS_FILE = Path(JSX_SCRIPT_PATH).parent / "render_options.json"
@@ -177,8 +185,8 @@ class JSXTrigger:
                     "Illustrator şu anda başka bir batch işliyor gibi görünüyor "
                     f"(lock: {LOCK_FILE}). Önceki işlem bitmeden tekrar tetiklemek "
                     "duplicate sayfalara yol açar — lütfen bekleyin. Eğer önceki "
-                    "işlem gerçekten çökmüşse ve 10 dakikadan eskiyse lock otomatik "
-                    "temizlenir, ya da dosyayı elle silebilirsiniz."
+                    f"işlem gerçekten çökmüşse ve {LOCK_STALE_SECONDS // 60} dakikadan eskiyse "
+                    "lock otomatik temizlenir, ya da dosyayı elle silebilirsiniz."
                 ),
             }
         try:
