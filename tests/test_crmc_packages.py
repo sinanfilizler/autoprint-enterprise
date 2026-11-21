@@ -731,6 +731,22 @@ class StampBrandTests(unittest.TestCase):
         self.assertIn("Made with love, just for you.", pg.extract_text())
         self.assertIn("yazı fontu bulunamadı", [w["tür"] for w in warns])
 
+    def test_qr_drawn_readable_and_raises_fit_limit(self):
+        import cv2
+        import numpy as np
+        import pypdfium2 as pdfium
+        brand = dict(self.on, CRMC_QR_URL="https://www.ornamentvillage.com")
+        warns = []
+        data = self._build(_branded_slips(), brand, warns)
+        self.assertEqual(warns, [])
+        img = np.array(pdfium.PdfDocument(data)[1].render(scale=300 / 72).to_pil().convert("L"))
+        crop = img[int(img.shape[0] * 0.8):, :int(img.shape[1] * 0.55)]
+        self.assertEqual(cv2.QRCodeDetector().detectAndDecode(crop)[0], "https://www.ornamentvillage.com")
+        self.assertGreater(cp.brand_height(brand), cp.LOGO_H)
+        limit = 612 - cp.brand_height(brand) - cp.COLLIDE_MARGIN
+        self.assertTrue(cp.brand_fits(cp.PageGeom(792, 612, left_bottom=limit), brand))
+        self.assertFalse(cp.brand_fits(cp.PageGeom(792, 612, left_bottom=limit + 0.1), brand))
+
     def test_missing_logo_warns(self):
         warns = []
         self._build(_branded_slips(), dict(self.on, CRMC_LOGO_PATH="/yok/logo.png"), warns)

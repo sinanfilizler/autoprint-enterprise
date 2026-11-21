@@ -647,7 +647,7 @@ FOOTER_ROWS = (("CRMC_FOOTER_LINE1", 40.0, "script", 12.5), ("CRMC_FOOTER_LINE2"
 URL_UNDERLINE_GAP, URL_UNDERLINE_W = 1.6, 0.7
 COLLIDE_MARGIN = 18.0
 RULE_MAX_THICK, RULE_PAD = 4.0, 2.0
-QR_SIZE = 44.0
+QR_SIZE, QR_Y = 66.0, 8.0         # ~2.3 cm; 44 pt telefonla okunmuyordu
 
 BRANDING_DEFAULTS = {
     "CRMC_BRANDING": False,
@@ -724,8 +724,16 @@ def stamp_position(g: PageGeom | None) -> tuple[float, float]:
     return g.label[2], min(max(y, STAMP_MIN_Y), g.height - STAMP_SIZE)
 
 
-def brand_fits(g: PageGeom) -> bool:
-    return g.left_bottom <= g.height - LOGO_H - COLLIDE_MARGIN
+def brand_height(brand: dict | None = None) -> float:
+    """Markalamanın sayfa altından kapladığı yükseklik (QR açıksa logodan uzun)."""
+    h = LOGO_H
+    if brand and str(brand.get("CRMC_QR_URL") or "").strip():
+        h = max(h, QR_Y + QR_SIZE - LOGO_Y)
+    return h
+
+
+def brand_fits(g: PageGeom, brand: dict | None = None) -> bool:
+    return g.left_bottom <= g.height - brand_height(brand) - COLLIDE_MARGIN
 
 
 _footer_fonts: dict[str, str | None] = {}
@@ -839,7 +847,7 @@ def _brand_overlay(brand: dict, logo, box: tuple):
         if qx + QR_SIZE > STAMP_LEFT_LIMIT:
             issues.append("QR sığmadı")
         else:
-            _draw_qr(c, qr, llx + qx, lly + LOGO_Y, QR_SIZE)
+            _draw_qr(c, qr, llx + qx, lly + QR_Y, QR_SIZE)
     c.save()
     return PdfReader(io.BytesIO(buf.getvalue())).pages[0], issues
 
@@ -848,7 +856,7 @@ def _draw_qr(c, data: str, x: float, y: float, size: float) -> None:
     from reportlab.graphics import renderPDF
     from reportlab.graphics.barcode.qr import QrCodeWidget
     from reportlab.graphics.shapes import Drawing
-    w = QrCodeWidget(data)
+    w = QrCodeWidget(data, barLevel="M")   # orta hata düzeltme: baskı lekelerine dayanıklı
     bx0, by0, bx1, by1 = w.getBounds()
     d = Drawing(size, size, transform=[size / (bx1 - bx0), 0, 0, size / (by1 - by0), 0, 0])
     d.add(w)
@@ -976,7 +984,7 @@ def _render_block_pages(w, b: Block, num: int, run_id: str, src, plumber, brand:
         issues: list[str] = []
         page.merge_page(_page_overlay(stamp_text(run_id, num, j, b), g, box))
         if on and g is not None:
-            if not brand_fits(g):
+            if not brand_fits(g, brand):
                 issues.append("alt marka sığmadı")
             else:
                 if box not in cache:
