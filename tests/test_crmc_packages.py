@@ -300,7 +300,7 @@ class BuildPdfTests(unittest.TestCase):
     def _texts(self, data):
         return [pg.extract_text() or "" for pg in PdfReader(io.BytesIO(data)).pages]
 
-    def test_summary_divider_and_stamps(self):
+    def test_stamps_without_summary_or_divider(self):
         pages = [page(OID[0], item("crmc5")),
                  page(OID[1], item("GX1")),
                  page(OID[2], item("crmc1") + item("crmc2")),
@@ -312,16 +312,15 @@ class BuildPdfTests(unittest.TestCase):
         files = cp.build_pdfs(blocks, {"pkg": slips}, "R1", {"Belirsiz sayfa": 1})
         self.assertEqual([f[0] for f in files], ["CRMC_R1_001.pdf"])
         t = self._texts(files[0][1])
-        self.assertEqual(len(t), 1 + 3 + 1 + 1)               # özet + crmc1(2) + crmc5 + ayraç + GX1
-        self.assertIn("Toplam blok: 3", t[0])
-        self.assertIn("R1 · #001 · 1/2", t[1])
-        self.assertIn(OID[2], t[1])
-        self.assertIn("R1 · #001 · 2/2", t[2])
-        self.assertIn("R1 · #002 · 1/1", t[3])
-        self.assertIn("DİĞER SKU'LAR", t[4])
-        self.assertIn("R1 · #003 · 1/1 · DİĞER", t[5])
-        self.assertIn(OID[1], t[5])
-        self.assertEqual(PdfReader(io.BytesIO(files[0][1])).pages[1].mediabox.width, 792)
+        self.assertEqual(len(t), 2 + 1 + 1)                   # crmc1(2) + crmc5 + GX1; özet/ayraç yok
+        self.assertIn("R1 · #001 · 1/2", t[0])
+        self.assertIn(OID[2], t[0])
+        self.assertIn("R1 · #001 · 2/2", t[1])
+        self.assertIn("R1 · #002 · 1/1", t[2])
+        self.assertIn("R1 · #003 · 1/1 · DİĞER", t[3])
+        self.assertIn(OID[1], t[3])
+        self.assertFalse(any("DİĞER SKU'LAR" in x or "Toplam blok" in x for x in t))
+        self.assertEqual(PdfReader(io.BytesIO(files[0][1])).pages[0].mediabox.width, 792)
 
     def test_split_every_100_blocks(self):
         blocks, slips = self._blocks(150, 60)
@@ -330,13 +329,10 @@ class BuildPdfTests(unittest.TestCase):
         texts = [self._texts(d) for _, d in files]
         stamped = [sum(1 for x in t if "R2 · #" in x) for t in texts]
         self.assertEqual(stamped, [100, 100, 10])
-        self.assertEqual(len(texts[1]), 100 + 1)              # 50 normal + ayraç + 50 diğer
-        self.assertIn("CRMC Paket", texts[0][0])              # özet sadece ilk dosyada
-        self.assertNotIn("CRMC Paket", texts[1][0])
+        self.assertEqual([len(t) for t in texts], [100, 100, 10])   # sadece slip sayfaları
         t2 = self._texts(files[1][1])
         self.assertIn("#101 · 1/1", t2[0])
-        self.assertIn("DİĞER SKU'LAR", t2[50])
-        self.assertIn("#151 · 1/1 · DİĞER", t2[51])
+        self.assertIn("#151 · 1/1 · DİĞER", t2[50])
         self.assertIn("#210 · 1/1 · DİĞER", self._texts(files[2][1])[-1])
 
 
@@ -469,10 +465,8 @@ class ShapeTests(unittest.TestCase):
 
         files = cp.build_pdfs(sel, {"pkg": slips}, "R9", scope_label="Sadece ROUND")
         texts = [pg.extract_text() or "" for pg in PdfReader(io.BytesIO(files[0][1])).pages]
-        self.assertIn("Kapsam: Sadece ROUND", texts[0])
-        self.assertIn("ROUND: 1 blok (#001-#001)", texts[0])
-        self.assertIn("MIXED: 1 blok (#002-#002)", texts[0])
-        stamps = [t for t in texts[1:] if "R9 · #" in t]
+        stamps = [t for t in texts if "R9 · #" in t]
+        self.assertEqual(len(stamps), len(texts))                    # özet sayfası yok
         self.assertEqual(len(stamps), 4)
         self.assertIn("#001 · 1/1 · R", stamps[0])
         self.assertIn("#002 · 1/1 · MIX R: crmc1 | H: crm1228", stamps[1])
@@ -502,8 +496,8 @@ class ShapeTests(unittest.TestCase):
         for scope in ("ROUND", "HEART"):                             # her kapsamda girer
             self.assertIn(OID[0], [b.order_id for b in cp.select_blocks(blocks, scope)])
         files = cp.build_pdfs(blocks, {"pkg": slips}, "R1")
-        summary = (PdfReader(io.BytesIO(files[0][1])).pages[0].extract_text() or "")
-        self.assertIn("SNOWGLOBE: 1 blok (#004-#004)", summary)
+        fourth = (PdfReader(io.BytesIO(files[0][1])).pages[3].extract_text() or "")
+        self.assertIn("R1 · #004 · 1/1 · SG", fourth)
 
     def test_manual_shapes_file(self):
         with tempfile.TemporaryDirectory() as d:
@@ -570,7 +564,7 @@ class StampBrandTests(unittest.TestCase):
         files = cp.build_pdfs(blocks, {"pkg": slips}, "R1", branding=brand, warnings_out=warns)
         return files[0][1]
 
-    def _page(self, data, i=1):
+    def _page(self, data, i=0):
         import pdfplumber
         pdf = pdfplumber.open(io.BytesIO(data))
         self.addCleanup(pdf.close)
@@ -579,7 +573,7 @@ class StampBrandTests(unittest.TestCase):
     def _stamp_words(self, pg):
         return [w for w in pg.extract_words() if w["text"] == "R1"]
 
-    def _pixel(self, data, x, top, i=1):
+    def _pixel(self, data, x, top, i=0):
         import pypdfium2 as pdfium
         img = pdfium.PdfDocument(data)[i].render(scale=2).to_pil().convert("L")
         return img.getpixel((int(x * 2), int(top * 2)))
@@ -607,7 +601,7 @@ class StampBrandTests(unittest.TestCase):
         slips = slips_pdf(pages)
         blocks, _ = cp.parse_slips(slips, "pkg", "pkg.zip")
         data = cp.build_pdfs(blocks, {"pkg": slips}, "R1", branding=self.off)[0][1]
-        pg = self._page(data, 2)
+        pg = self._page(data, 1)
         (r1,) = self._stamp_words(pg)
         line = [w for w in pg.extract_words() if abs(w["bottom"] - r1["bottom"]) < 1]
         self.assertAlmostEqual(max(w["x1"] for w in line), 752, delta=1.5)
@@ -679,7 +673,7 @@ class StampBrandTests(unittest.TestCase):
         slips = _branded_slips()
         data = self._build(slips, self.off)
         orig = PdfReader(io.BytesIO(slips)).pages[0].extract_text()
-        out = PdfReader(io.BytesIO(data)).pages[1].extract_text()
+        out = PdfReader(io.BytesIO(data)).pages[0].extract_text()
         self.assertIn(orig.strip().splitlines()[0], out)
         self.assertNotIn("Made with love", out)
         self.assertNotIn("ornamentvillage", out)
@@ -739,7 +733,7 @@ class StampBrandTests(unittest.TestCase):
         warns = []
         data = self._build(_branded_slips(), brand, warns)
         self.assertEqual(warns, [])
-        img = np.array(pdfium.PdfDocument(data)[1].render(scale=300 / 72).to_pil().convert("L"))
+        img = np.array(pdfium.PdfDocument(data)[0].render(scale=300 / 72).to_pil().convert("L"))
         crop = img[int(img.shape[0] * 0.8):, :int(img.shape[1] * 0.55)]
         self.assertEqual(cv2.QRCodeDetector().detectAndDecode(crop)[0], "https://www.ornamentvillage.com")
         self.assertGreater(cp.brand_height(brand), cp.LOGO_H)

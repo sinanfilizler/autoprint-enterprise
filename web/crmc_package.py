@@ -41,16 +41,31 @@ def _block_rows(blocks, selected, printed) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def _archive(res, printed) -> None:
+    """Basılmış eski ZIP'leri inbox/_basildi klasörüne taşır (silmez), sonucu ekranda gösterir."""
+    moved, errors = cp.archive_printed(res, printed)
+    if moved:
+        st.toast(f"{moved} basılmış ZIP {cp.ARCHIVE_DIR} klasörüne taşındı.")
+    if errors:
+        st.warning(f"{len(errors)} ZIP taşınamadı (yerinde kaldı): " + "; ".join(errors[:5]))
+
+
 def render_crmc_package(sc) -> None:
     st.subheader("CRMC Paket")
     path, prefixes = cp.inbox_path(), cp.sku_prefixes()
     st.caption(f"Inbox: `{path}` · SKU önekleri: {', '.join(prefixes)} · Inbox'taki dosyalara dokunulmaz.")
 
-    if st.button("🔄 Inbox'ı Tara", key="crmc_scan_btn") or "crmc_scan" not in st.session_state:
+    # "Tekrar bas" açıkken basılıp taşınan ZIP'lere (_basildi) de bakılır; değişince yeniden taranır
+    want_archive = bool(st.session_state.get("crmc_reprint"))
+    if (st.button("🔄 Inbox'ı Tara", key="crmc_scan_btn") or "crmc_scan" not in st.session_state
+            or st.session_state.get("crmc_scan_archive") != want_archive):
         with st.spinner("Inbox taranıyor..."):
-            st.session_state["crmc_scan"] = cp.scan_inbox(path, prefixes)
+            st.session_state["crmc_scan"] = cp.scan_inbox(path, prefixes, include_archive=want_archive)
+            st.session_state["crmc_scan_archive"] = want_archive
             # Template klasörü sadece okunur; ROUND/HEART ayrımı buradan gelir
             st.session_state["crmc_tpl_index"] = cp.build_template_index()
+            if not want_archive:
+                _archive(st.session_state["crmc_scan"], cp.load_printed())
         st.session_state.pop("crmc_outputs", None)
     res: cp.ScanResult = st.session_state["crmc_scan"]
 
@@ -85,7 +100,7 @@ def render_crmc_package(sc) -> None:
 
     warnings = [w for w in res.warnings if not w["paket"] or w["paket"] in shown_pkgs]
     if not queue_note:
-        warnings += cp.queue_warnings(res.blocks, candidates, queue, prefixes)
+        warnings += cp.queue_warnings(res.blocks, candidates, queue, prefixes, printed)
 
     # ── ROUND / HEART ──
     index = st.session_state.get("crmc_tpl_index")
@@ -167,12 +182,15 @@ def render_crmc_package(sc) -> None:
             with st.expander(f"Markalama uyarıları ({len(out['warnings'])})"):
                 st.dataframe(pd.DataFrame(out["warnings"]), use_container_width=True, hide_index=True)
         for name, data in out["files"]:
+            # İndirme sayfayı yenilemesin: yenilenince diğer PDF'lerin linkleri geçersiz oluyordu
             st.download_button(f"⬇️ {name}", data, file_name=name, mime="application/pdf",
-                               key=f"crmc_dl_{name}")
+                               key=f"crmc_dl_{name}", on_click="ignore")
         st.divider()
         confirm = st.checkbox("Bu PDF'leri bastım", key="crmc_confirm")
         if st.button("✅ Basıldı olarak işaretle", disabled=not confirm, key="crmc_mark"):
             n = cp.mark_printed(out["keys"], out["run_id"])
+            if not st.session_state.get("crmc_scan_archive"):
+                _archive(res, cp.load_printed())
             st.session_state.pop("crmc_outputs", None)
             st.session_state.pop("crmc_confirm", None)
             st.success(f"{n} blok basıldı olarak kaydedildi.")

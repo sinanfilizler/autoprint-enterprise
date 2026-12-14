@@ -153,7 +153,7 @@ Streamlit, Render/Railway free tier, Google Sheets API (gspread), Python watchdo
 - Kalem satırı "crmc2471 - (QTY: 1) - Başlık"; adet 1'den büyükse Amazon yıldızlar: "(QTY: *4*)".
   Tek okuyucu parse_item_line (başka yerde QTY regex'i yazma). Sayfa/satır sonunda bölünmüş
   "(QTY:" sonraki satırla birleştirilir; QTY içerip okunamayan satır "Okunamayan SKU satırı" uyarısı.
-  Adet>1 blok: tabloda "Adet>1" sütunu, damga sonunda " · ADET crmc2471 x4", özet sayfasında sayısı.
+  Adet>1 blok: tabloda "Adet>1" sütunu, damga sonunda " · ADET crmc2471 x4". PDF'lerde özet/ayraç sayfası yok (sadece slipler).
 - Markalama (varsayılan kapalı): data/crmc_branding.json (sekmedeki "Markalama" bölümünden; aynı anahtarlar
   .env'de de verilebilir: CRMC_BRANDING, CRMC_LOGO_PATH, CRMC_FOOTER_FONT, CRMC_FOOTER_LINE1/2, CRMC_FOOTER_URL,
   CRMC_QR_URL). Sol alta logo + 2 satır el yazısı (Monotype Corsiva Bold 12.5) + site adı (kalın 11, altı çizili);

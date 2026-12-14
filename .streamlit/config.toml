@@ -5,3 +5,8 @@ backgroundColor = "#0e1117"
 secondaryBackgroundColor = "#161b27"
 textColor = "#e8eaf0"
 font = "sans serif"
+
+[server]
+# Dosya izleyici (watchdog yok, 0.2 sn'de bir yoklama) 2400+ dosyayı sürekli tarayıp ~3.5 çekirdek yiyordu.
+# Kod değişikliği panel yeniden başlatılınca devreye girer.
+fileWatcherType = "none"

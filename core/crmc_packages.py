@@ -13,7 +13,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import copy
 import re
+import threading
 import time
 import zipfile
 from dataclasses import dataclass, field
@@ -31,6 +33,8 @@ DEFAULT_FOOTER_FONT = Path(__file__).parent.parent / "data" / "brand" / "Monotyp
 SKIP_SUFFIXES = (".crdownload", ".tmp", ".part")
 MIN_AGE_SEC = 10            # son 10 sn'de değişen ZIP henüz yazılıyor olabilir
 STALE_MIN = 30              # en yeni ZIP bundan eskiyse "indirme duruyor olabilir"
+ARCHIVE_DIR = "_basildi"    # bütün blokları basılmış ZIP'ler inbox içinde buraya taşınır (silinmez)
+ARCHIVE_MIN_AGE_DAYS = 2    # bundan yeni ZIP'ler basılmış olsa da yerinde kalır
 BLOCKS_PER_FILE = 100
 OTHER_LABEL = "DİĞER SKU'LU BLOKLAR"
 
@@ -129,6 +133,12 @@ class Block:
     @property
     def first_sku(self) -> str:
         return self.items[0].sku if self.items else ""
+
+    @property
+    def sort_sku(self) -> str:
+        """Sıralama SKU'su: en küçük SKU. Sheet'te (Render_Sheet.jsx) mix SKU sipariş en küçük SKU'sunun
+        yerine toplu konuyor; slip de oraya düşsün (slipte ilk yazılan SKU olmayabilir)."""
+        return min(self.skus, key=natural_key) if self.items else ""
 
     @property
     def has_personalization(self) -> bool:
@@ -315,9 +325,44 @@ def _read_slips(raw: bytes) -> bytes | None:
 
 # ── Inbox tarama ──────────────────────────────────────────────────────────────
 
+# Ağ paylaşımındaki her ZIP'i her taramada baştan okumak dakikalar sürüyordu (1700 ZIP ≈ 2 dk);
+# her yeni panel oturumu da tarama başlattığı için taramalar üst üste biniyordu.
+# Ayrıştırma sonucu (ad, boyut, tarih) anahtarıyla süreç içinde tutulur, sadece yeni/değişen ZIP okunur.
+_ZIP_CACHE: dict[tuple, tuple] = {}
+_ZIP_CACHE_LOCK = threading.Lock()
+
+
+def _parse_zip(p: Path, pkg_id: str, mtime: float):
+    """(slips, blocks, warns) ya da tekrar denenecekse neden metni. Bloklar kopya döner (sonradan değiştiriliyor)."""
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        return f"okunamadı ({e})"
+    key = (p.name, size, mtime)
+    with _ZIP_CACHE_LOCK:
+        hit = _ZIP_CACHE.get(key)
+    if hit is None:
+        try:
+            slips = _read_slips(p.read_bytes())
+        except (zipfile.BadZipFile, OSError, EOFError) as e:
+            return f"ZIP açılamadı ({type(e).__name__})"
+        if slips is None:
+            return "slips.pdf yok"
+        try:
+            blocks, warns = parse_slips(slips, pkg_id, p.name)
+        except Exception as e:  # bozuk / yarım PDF
+            return f"slips.pdf okunamadı ({type(e).__name__})"
+        hit = (slips, blocks, warns)
+        with _ZIP_CACHE_LOCK:
+            _ZIP_CACHE[key] = hit
+    slips, blocks, warns = hit
+    return slips, copy.deepcopy(blocks), copy.deepcopy(warns)
+
+
 def scan_inbox(path: Path | str | None = None, prefixes: tuple[str, ...] | None = None,
-               now: float | None = None) -> ScanResult:
-    """Inbox'ı okur (sadece okuma). Paketleri ayrıştırır, kopya order ID'lerde ilkini tutar."""
+               now: float | None = None, include_archive: bool = False) -> ScanResult:
+    """Inbox'ı okur (sadece okuma). Paketleri ayrıştırır, kopya order ID'lerde ilkini tutar.
+    include_archive: basılıp taşınmış ZIP'lere (ARCHIVE_DIR) de bakar, tekrar baskı için."""
     path = Path(path) if path else inbox_path()
     prefixes = sku_prefixes() if prefixes is None else prefixes
     now = time.time() if now is None else now
@@ -326,7 +371,10 @@ def scan_inbox(path: Path | str | None = None, prefixes: tuple[str, ...] | None 
         if not path.is_dir():
             return ScanResult(False, error=f"Inbox bulunamadı: {path}")
         # Orijinal 'x.zip', Chrome kopyası 'x (1).zip'den önce gelsin
-        entries = sorted(path.iterdir(), key=lambda p: (package_id_from_name(p.name), len(p.name), p.name))
+        entries = list(path.iterdir())
+        if include_archive and (path / ARCHIVE_DIR).is_dir():
+            entries += list((path / ARCHIVE_DIR).iterdir())
+        entries = sorted(entries, key=lambda p: (package_id_from_name(p.name), len(p.name), p.name))
     except OSError as e:
         return ScanResult(False, error=f"Inbox okunamadı: {path} ({e})")
 
@@ -354,20 +402,11 @@ def scan_inbox(path: Path | str | None = None, prefixes: tuple[str, ...] | None 
             res.skipped.append({"zip": name, "neden": "aynı paketin kopya indirmesi"})
             continue
 
-        try:
-            slips = _read_slips(p.read_bytes())
-        except (zipfile.BadZipFile, OSError, EOFError) as e:
-            res.retry.append({"zip": name, "neden": f"ZIP açılamadı ({type(e).__name__})"})
+        parsed = _parse_zip(p, pkg_id, mtime)
+        if isinstance(parsed, str):
+            res.retry.append({"zip": name, "neden": parsed})
             continue
-        if slips is None:
-            res.retry.append({"zip": name, "neden": "slips.pdf yok"})
-            continue
-
-        try:
-            blocks, warns = parse_slips(slips, pkg_id, name)
-        except Exception as e:  # bozuk / yarım PDF
-            res.retry.append({"zip": name, "neden": f"slips.pdf okunamadı ({type(e).__name__})"})
-            continue
+        slips, blocks, warns = parsed
 
         all_skus = [s for b in blocks for s in b.skus]
         if not any(is_listed_sku(s, prefixes) for s in all_skus):
@@ -523,23 +562,26 @@ def save_manual_shapes(shapes: dict[str, str], path: Path | None = None) -> None
 
 def sort_blocks(blocks: list[Block]) -> list[Block]:
     """
-    Normal bloklar şekil bölümüne göre (ROUND, HEART, MIXED, SNOWGLOBE, UNKNOWN), bölüm içinde SKU (doğal)
-    + order_id; 'diğer' bloklar aynı SKU kuralıyla en sonda. Şekil atanmadıysa sadece SKU sırası.
+    Normal bloklar şekil bölümüne göre (ROUND, HEART, MIXED, SNOWGLOBE, UNKNOWN), bölüm içinde en küçük SKU
+    (doğal) + order_id; 'diğer' bloklar aynı SKU kuralıyla en sonda. Şekil atanmadıysa sadece SKU sırası.
     """
     def k(b: Block):
         section = 0 if b.is_other else SHAPE_ORDER.get(b.shape, 5) if b.shape else 0
-        return (b.is_other, section, natural_key(b.first_sku), b.order_id or "", b.package_id, b.pages[0])
+        return (b.is_other, section, natural_key(b.sort_sku), b.order_id or "", b.package_id, b.pages[0])
     return sorted(blocks, key=k)
 
 
 def queue_warnings(scan_blocks: list[Block], candidate_blocks: list[Block],
-                   queue: list[dict], prefixes: tuple[str, ...]) -> list[dict]:
+                   queue: list[dict], prefixes: tuple[str, ...],
+                   printed: dict | None = None) -> list[dict]:
     """
     - Kuyrukta olup hiçbir ZIP'te görünmeyen (listedeki SKU'lu) sipariş.
     - ZIP'te olup kuyrukta olmayan, kişiselleştirmeli blok (sadece basılacak adaylar).
     """
     warns = []
     zip_orders = {b.order_id for b in scan_blocks if b.order_id}
+    # Basılıp ARCHIVE_DIR'e taşınan ZIP'lerin siparişleri taramada yok ama ZIP'i var
+    zip_orders |= {k.split("|", 1)[0] for k in (printed or {})}
     queue_orders = {str(r.get("order_id", "")).strip() for r in queue}
     missing: dict[str, set] = {}
     for r in queue:
@@ -555,6 +597,45 @@ def queue_warnings(scan_blocks: list[Block], candidate_blocks: list[Block],
             warns.append(_warn("ZIP'te var, kuyrukta yok", b.package_id, b.order_id,
                                f"{', '.join(b.skus)}: slip henüz yüklenmemiş olabilir"))
     return warns
+
+
+def archive_printed(res: ScanResult, printed: dict, path: Path | str | None = None,
+                    now: float | None = None) -> tuple[int, list[str]]:
+    """
+    Bütün blokları basılmış ve ARCHIVE_MIN_AGE_DAYS'ten eski ZIP'leri (Chrome kopyalarıyla birlikte)
+    inbox/ARCHIVE_DIR klasörüne taşır. Hiçbir dosya silinmez; hedefte aynı ad varsa dokunulmaz.
+    Dönüş: (taşınan ZIP sayısı, hata metinleri).
+    """
+    path = Path(path) if path else inbox_path()
+    now = time.time() if now is None else now
+    done = {p.package_id for p in res.packages
+            if p.blocks and all(b.key in printed for b in p.blocks)
+            and now - p.mtime > ARCHIVE_MIN_AGE_DAYS * 86400}
+    if not done:
+        return 0, []
+    dest = path / ARCHIVE_DIR
+    moved, errors = 0, []
+    try:
+        dest.mkdir(exist_ok=True)
+        entries = list(path.iterdir())
+    except OSError as e:
+        return 0, [f"{ARCHIVE_DIR} klasörü açılamadı ({e})"]
+    for f in entries:
+        if not f.is_file() or not f.name.lower().endswith(".zip") or package_id_from_name(f.name) not in done:
+            continue
+        target = dest / f.name
+        if target.exists():
+            continue
+        try:
+            f.rename(target)
+            moved += 1
+        except OSError as e:
+            errors.append(f"{f.name}: taşınamadı ({e})")
+    # Taşınanlar artık taranmıyor; hafızada tutulmasınlar
+    with _ZIP_CACHE_LOCK:
+        for k in [k for k in _ZIP_CACHE if package_id_from_name(k[0]) in done]:
+            del _ZIP_CACHE[k]
+    return moved, errors
 
 
 # ── Basıldı kaydı ─────────────────────────────────────────────────────────────
@@ -895,78 +976,6 @@ def _section_ranges(blocks: list[Block]) -> list[str]:
     return out
 
 
-def _summary_pages(blocks: list[Block], run_id: str, warn_counts: dict[str, int], n_files: int,
-                   scope_label: str = "") -> bytes:
-    from reportlab.lib.pagesizes import letter, landscape
-    from reportlab.pdfgen import canvas
-
-    reg, bold, _ = _font()
-    W, H = landscape(letter)
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=(W, H))
-    others = [b for b in blocks if b.is_other]
-    other_skus = sorted({s for b in others for s in b.skus}, key=natural_key)
-    y = H - 50
-
-    def line(text, size=10, font=reg, dx=0):
-        nonlocal y
-        if y < 50:
-            c.showPage()
-            y = H - 50
-        c.setFont(font, size)
-        c.drawString(40 + dx, y, _t(text))
-        y -= size + 5
-
-    line(f"CRMC Paket Özeti  ·  {run_id}", 16, bold)
-    line(f"Oluşturma: {datetime.now():%Y-%m-%d %H:%M}  ·  {n_files} dosya"
-         + (f"  ·  Kapsam: {scope_label}" if scope_label else ""), 9)
-    y -= 6
-    line(f"Toplam blok: {len(blocks)}    Toplam sayfa: {sum(b.page_count for b in blocks)}    "
-         f"Paket: {len({b.package_id for b in blocks})}", 11, bold)
-    line(f"{OTHER_LABEL}: {len(others)} blok" + (f"  ({', '.join(other_skus)})" if other_skus else ""), 10)
-    multi = [b for b in blocks if b.multi_qty]
-    if multi:
-        line(f"Adet>1 blok: {len(multi)}  (damgada 'ADET sku xN', elle eşlerken dikkat)", 10, bold)
-    if any(b.shape for b in blocks):
-        for r in _section_ranges(blocks):
-            line(r, 10)
-    if warn_counts:
-        line("Uyarılar: " + ", ".join(f"{k} {v}" for k, v in warn_counts.items()), 10)
-    else:
-        line("Uyarı yok.", 10)
-    y -= 8
-    cols = [("SKU", 0), ("Blok", 160), ("Adet", 220), ("Gift box", 280), ("Şekil", 350), ("", 410)]
-    c.setFont(bold, 10)
-    for title, dx in cols:
-        c.drawString(40 + dx, y, _t(title))
-    y -= 15
-    for r in summary_rows(blocks):
-        if y < 50:
-            c.showPage()
-            y = H - 50
-        c.setFont(reg, 10)
-        for val, (_, dx) in zip([r["sku"], r["blok"], r["adet"], r["gift_box"], r["şekil"], "DİĞER" if r["diğer"] else ""], cols):
-            c.drawString(40 + dx, y, _t(str(val)))
-        y -= 14
-    c.save()
-    return buf.getvalue()
-
-
-def _divider_page(run_id: str, count: int) -> bytes:
-    from reportlab.lib.pagesizes import letter, landscape
-    from reportlab.pdfgen import canvas
-    reg, bold, _ = _font()
-    W, H = landscape(letter)
-    buf = io.BytesIO()
-    c = canvas.Canvas(buf, pagesize=(W, H))
-    c.setFont(bold, 48)
-    c.drawCentredString(W / 2, H / 2 + 10, _t("DİĞER SKU'LAR"))
-    c.setFont(reg, 14)
-    c.drawCentredString(W / 2, H / 2 - 30, _t(f"{count} blok  ·  {run_id}"))
-    c.save()
-    return buf.getvalue()
-
-
 def _render_block_pages(w, b: Block, num: int, run_id: str, src, plumber, brand: dict | None, logo,
                         warnings_out: list | None, max_pages: int | None = None,
                         brand_cache: dict | None = None) -> None:
@@ -1002,8 +1011,8 @@ def build_pdfs(blocks: list[Block], slips_by_package: dict[str, bytes], run_id: 
                per_file: int = BLOCKS_PER_FILE, scope_label: str = "",
                branding: dict | None = None, warnings_out: list | None = None) -> list[tuple[str, bytes]]:
     """
-    Sıralı bloklardan damgalı PDF'ler üretir (bellekte). İlk dosyanın başında özet sayfası,
-    'diğer' bölümünün önünde ayraç sayfası. Dönüş: [(dosya_adı, bytes), ...]
+    Sıralı bloklardan damgalı PDF'ler üretir (bellekte). Sadece slip sayfaları; özet/ayraç sayfası yok
+    (kullanıcı istemedi, 2026-12). Dönüş: [(dosya_adı, bytes), ...]
     branding None ise data/crmc_branding.json okunur; markalama uyarıları warnings_out'a eklenir.
     """
     import pdfplumber
@@ -1021,23 +1030,15 @@ def build_pdfs(blocks: list[Block], slips_by_package: dict[str, bytes], run_id: 
     readers = {pid: PdfReader(io.BytesIO(data)) for pid, data in slips_by_package.items()}
     plumbers = {pid: pdfplumber.open(io.BytesIO(data)) for pid, data in slips_by_package.items()}
     chunks = [blocks[i:i + per_file] for i in range(0, len(blocks), per_file)] or [[]]
-    n_others = sum(1 for b in blocks if b.is_other)
     out = []
     num = 0
-    divider_done = False
     brand_cache: dict = {}
 
     try:
         for ci, chunk in enumerate(chunks, 1):
             w = PdfWriter()
-            if ci == 1:
-                for pg in PdfReader(io.BytesIO(_summary_pages(blocks, run_id, warn_counts or {}, len(chunks), scope_label))).pages:
-                    w.add_page(pg)
             for b in chunk:
                 num += 1
-                if b.is_other and not divider_done:
-                    w.add_page(PdfReader(io.BytesIO(_divider_page(run_id, n_others))).pages[0])
-                    divider_done = True
                 _render_block_pages(w, b, num, run_id, readers[b.package_id], plumbers.get(b.package_id),
                                     brand, logo, warnings_out, brand_cache=brand_cache)
             buf = io.BytesIO()
