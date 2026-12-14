@@ -79,6 +79,37 @@
         if (A.suffix !== B.suffix) return (A.suffix < B.suffix) ? -1 : (A.suffix > B.suffix ? 1 : 0);
         return 0;
     }
+    // --- MIX SKU SİPARİŞ: aynı şekildeki farklı SKU'lu bir siparişin ürünleri yan yana ve aynı sheet'te ---
+    // SKU sırasına göre dizilmiş listede sipariş, en küçük SKU'sunun yerine toplu konur. Sheet sonuna
+    // sığmayan grup sonraki sheet'in başına geçer, aradaki boşluğu sıradaki tekil ürünler doldurur.
+    // Manuel siparişler hariç (order_id eklenme saniyesinden üretiliyor, gerçek sipariş değil).
+    function groupMixedOrders(lst, slots) {
+        var skus = {};
+        for (var i = 0; i < lst.length; i++) { var o = lst[i].ord; if (o.is_manual) continue;
+            var k = String(o.order_id); if (!skus[k]) skus[k] = {}; skus[k][o.sku] = true; }
+        var mixed = {};
+        for (var k in skus) { var n = 0; for (var s in skus[k]) n++; if (n > 1) mixed[k] = true; }
+        var units = [], done = {};
+        for (var i = 0; i < lst.length; i++) {
+            var o = lst[i].ord, k = String(o.order_id);
+            if (o.is_manual || !mixed[k]) { units.push([lst[i]]); continue; }
+            if (done[k]) continue;
+            done[k] = true; var u = [];
+            for (var j = i; j < lst.length; j++) if (!lst[j].ord.is_manual && String(lst[j].ord.order_id) === k) u.push(lst[j]);
+            units.push(u);
+        }
+        var out = [], pending = [];
+        function put(u) { for (var x = 0; x < u.length; x++) out.push(u[x]); }
+        function room() { return slots - (out.length % slots); }
+        function flush() { for (var p = 0; p < pending.length; ) { if (pending[p].length <= room()) { put(pending[p]); pending.splice(p, 1); } else p++; } }
+        for (var i = 0; i < units.length; i++) {
+            flush();
+            var u = units[i];
+            if (u.length > 1 && u.length <= slots && u.length > room()) pending.push(u); else put(u);
+        }
+        while (pending.length) { flush(); if (pending.length) put(pending.shift()); }
+        return out;
+    }
     function ensureFolder(f) { if(!f.exists)f.create(); return f; }
     function pad(n) { return (n<10)?"00"+n:(n<100)?"0"+n:n; }
     function getTimestamp() { var d=new Date(); return d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate())+"_"+pad(d.getHours())+pad(d.getMinutes())+pad(d.getSeconds()); }
@@ -178,12 +209,25 @@
         
         // Seçim boşsa panodaki eski içerik yapıştırılmasın
         if(!src.selection || src.selection.length===0) throw new Error("şablondan kopyalanacak parça seçilemedi");
-        app.copy(); app.activeDocument=tgt; app.paste();
-        var p=tgt.selection; if(p.length===0) return;
-        var g=(p.length===1 && p[0].typename==="GroupItem")?p[0]:(app.executeMenuCommand("group"),tgt.selection[0]);
-        var po=null; (function r(c){for(var i=0;i<c.pageItems.length;i++){if(c.pageItems[i].name===OUTLINE_NAME){po=c.pageItems[i];return;} if(c.pageItems[i].typename==="GroupItem")r(c.pageItems[i]);}})(g);
-        if(po){ var b=po.geometricBounds; g.translate(x-b[0], y-b[1]); }
-        g.selected=true; app.executeMenuCommand("ungroup"); tgt.selection=null;
+        // Pano (app.copy/paste) yerine duplicate(): Illustrator öndeki uygulama değilken copy/paste
+        // "Illustrator must be the front application" hatası veriyordu (2026-12-10, 658 ürün düştü).
+        var sel=[]; for(var i=0;i<src.selection.length;i++) sel.push(src.selection[i]);
+        src.selection=null;
+        app.activeDocument=tgt;
+        var lay=tgt.activeLayer; lay.locked=false; lay.visible=true;
+        // Başka belgedeki gruba duplicate MRAP hatası veriyor, o yüzden doğrudan katmana kopyalanır.
+        // selection üstten alta sıralı; sondan başa PLACEATBEGINNING ile yığın sırası korunur.
+        var dups=[];
+        for(var i=sel.length-1;i>=0;i--) dups.unshift(sel[i].duplicate(lay, ElementPlacement.PLACEATBEGINNING));
+        // Eski davranış: tek grup yapıştırılınca ungroup ediliyordu
+        if(dups.length===1 && dups[0].typename==="GroupItem") {
+            var g=dups[0]; dups=[];
+            while(g.pageItems.length>0) { var c=g.pageItems[0]; c.move(g, ElementPlacement.PLACEBEFORE); dups.push(c); }
+            g.remove();
+        }
+        var po=null; (function r(c){for(var i=0;i<c.length;i++){if(po)return; if(c[i].name===OUTLINE_NAME){po=c[i];return;} if(c[i].typename==="GroupItem")r(c[i].pageItems);}})(dups);
+        if(po){ var b=po.geometricBounds, dx=x-b[0], dy=y-b[1]; for(var i=0;i<dups.length;i++) dups[i].translate(dx, dy); }
+        tgt.selection=null;
     }
 
     // --- FIT RAPORU: sorunlu metin yerleşimleri batch klasöründe fit_report.csv ---
@@ -283,7 +327,8 @@
         lst.sort(function(a,b){ return compareSku(a.ord.sku, b.ord.sku); });
         
         var os=getOutlineSize(dat.tpl); if(!os) continue;
-        var gc=calculateGrid(os.w, os.h, sh); 
+        var gc=calculateGrid(os.w, os.h, sh);
+        lst=groupMixedOrders(lst, gc.slots);
         var sheets=Math.ceil(lst.length/gc.slots);
 
         for(var s=0; s<sheets; s++) {
