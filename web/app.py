@@ -531,7 +531,7 @@ with tab_upload:
     st.subheader("Packing Slip Yükle")
 
     upload_platform = st.radio(
-        "Kaynak", ["Amazon", "Etsy"], horizontal=True, key="upload_platform"
+        "Kaynak", ["Amazon", "Etsy", "Shopify"], horizontal=True, key="upload_platform"
     )
     upload_platform_key = upload_platform.lower()
 
@@ -540,6 +540,13 @@ with tab_upload:
             "HTML veya TXT packing slip dosyası seçin",
             type=["html", "htm", "txt"],
             accept_multiple_files=True,
+        )
+    elif upload_platform_key == "shopify":
+        uploaded_files = st.file_uploader(
+            "Shopify (Ornament Village) Packing Slip PDF",
+            type=["pdf"],
+            accept_multiple_files=True,
+            key="upload_shopify",
         )
     else:
         uploaded_files = st.file_uploader(
@@ -561,7 +568,7 @@ with tab_upload:
             for o in all_parsed:
                 o.setdefault("source", "internal")
                 o.setdefault("platform", upload_platform_key)
-            if upload_platform_key == "etsy" and sc:
+            if upload_platform_key in ("etsy", "shopify") and sc:
                 try:
                     no_font = apply_sku_fonts(all_parsed, sc.get_sku_fonts())
                     if no_font:
@@ -741,10 +748,6 @@ with tab_replacement:
 # ──────────────────────────────────────────────────────────────────────────────
 if not authenticated:
     st.stop()
-
-if tab_crmc is not None:
-    with tab_crmc:
-        render_crmc_package(sc)
 
 with tab_queue:
     col_title, col_refresh = st.columns([4, 1])
@@ -1375,3 +1378,8 @@ with tab_admin:
             else:
                 st.error("Bağlantı yok.")
 
+
+# CRMC Paket en sonda çizilir: inbox taraması uzun sürse de diğer sekmeler (Kuyruk vb.) beklemesin
+if tab_crmc is not None:
+    with tab_crmc:
+        render_crmc_package(sc)

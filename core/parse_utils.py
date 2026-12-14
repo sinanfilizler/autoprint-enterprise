@@ -12,7 +12,7 @@ from pathlib import Path
 def parse_uploaded_files(files, source_platform: str) -> tuple[list[dict], list[str]]:
     """
     Streamlit UploadedFile listesini platform'a göre parse eder.
-    source_platform: "amazon" veya "etsy"
+    source_platform: "amazon", "etsy" veya "shopify"
     Returns: (orders, warnings)
     """
     all_orders: list[dict] = []
@@ -31,6 +31,9 @@ def parse_uploaded_files(files, source_platform: str) -> tuple[list[dict], list[
             elif source_platform == "etsy":
                 from core.etsy_parser import EtsyParser
                 parsed, warns = EtsyParser(tmp_path).parse()
+            elif source_platform == "shopify":
+                from core.shopify_parser import ShopifyParser
+                parsed, warns = ShopifyParser(tmp_path).parse()
             else:
                 all_warnings.append(f"[{uf.name}] Bilinmeyen platform: {source_platform}")
                 continue
