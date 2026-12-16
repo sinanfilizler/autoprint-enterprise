@@ -347,6 +347,7 @@ class SheetsClient:
 
         # 1 write: batch log append
         self._log.append_rows(log_rows_to_add, value_input_option="RAW", table_range="A1")
+        self._cache.pop("log", None)
 
         # 1 write: tüm silmeleri tek batch_update isteğine topla
         # Yüksek satırdan başla → düşük satıra git (index kayması önlemi)
@@ -388,8 +389,14 @@ class SheetsClient:
         return True
 
     def get_log(self) -> list[dict]:
-        """Log sheet'indeki tüm işlenmiş siparişleri döner."""
-        return self._sheet_to_dicts(self._log)
+        """Log sheet'indeki tüm işlenmiş siparişleri döner (2dk cache; Log'a yazınca silinir).
+        Log on binlerce satır: her Streamlit çiziminde baştan indirmek saniyeler sürüyordu."""
+        cached = self._cache.get("log")
+        if cached and time.monotonic() - cached[0] < 120:
+            return cached[1]
+        result = self._sheet_to_dicts(self._log)
+        self._cache["log"] = (time.monotonic(), result)
+        return result
 
     def backfill_log_fields(self, orders: list[dict], fields: list[str]) -> dict:
         """
@@ -447,6 +454,7 @@ class SheetsClient:
         if updates:
             self._log.batch_update(updates, value_input_option="RAW")
             self._cache.pop("log", None)
+            self._cache.pop("log", None)
 
         return {"updated": updated, "not_found": not_found}
 
@@ -457,6 +465,7 @@ class SheetsClient:
         if count:
             self._log.delete_rows(2, len(all_rows))
             self._cache.pop("row_counts", None)
+            self._cache.pop("log", None)
         return count
 
     def row_counts(self) -> dict[str, int]:

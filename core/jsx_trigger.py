@@ -1,4 +1,6 @@
 import os
+import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -62,15 +64,46 @@ def illustrator_busy() -> bool:
 RENDER_OPTIONS_FILE = Path(JSX_SCRIPT_PATH).parent / "render_options.json"
 
 
+# shape → (klasör mtime, {"<sku>.ai" dosya adları}, {"<sku>_template*.ai" SKU'ları}).
+# Her sipariş için klasörü glob'lamak binlerce siparişlik kuyrukta sayfa çizimini dakikalara
+# çıkarıyordu. Klasöre dosya eklenip silinince mtime değişir, liste yeniden okunur.
+_TEMPLATE_INDEX: dict[str, tuple[float, frozenset, frozenset]] = {}
+_TEMPLATE_CHECKED: dict[str, float] = {}  # shape → son mtime kontrolü (monotonic)
+_TEMPLATE_RECHECK_SEC = 5
+
+
+def _template_index(shape: str) -> tuple[frozenset, frozenset]:
+    cached = _TEMPLATE_INDEX.get(shape)
+    now = time.monotonic()
+    if cached and now - _TEMPLATE_CHECKED.get(shape, 0) < _TEMPLATE_RECHECK_SEC:
+        return cached[1], cached[2]
+    _TEMPLATE_CHECKED[shape] = now
+    folder = Path(TEMPLATE_BASE) / shape
+    try:
+        mtime = folder.stat().st_mtime
+    except OSError:
+        return frozenset(), frozenset()
+    cached = _TEMPLATE_INDEX.get(shape)
+    if cached and cached[0] == mtime:
+        return cached[1], cached[2]
+    try:
+        names = [n for n in os.listdir(folder) if n.endswith(".ai") and not n.startswith(".")]
+    except OSError:
+        return frozenset(), frozenset()
+    plain = frozenset(names)
+    templated = frozenset(n.split("_template", 1)[0] for n in names if "_template" in n)
+    _TEMPLATE_INDEX[shape] = (mtime, plain, templated)
+    return plain, templated
+
+
 def detect_product_type(sku: str) -> str:
     if sku.startswith("ACRY2"):
         return "dog_round"
 
-    # Template klasör kontrolü — glob ile: boşluk/büyük-küçük harf farkları sorun çıkarmaz
-    template_base = Path(TEMPLATE_BASE)
+    # Template klasör kontrolü (klasör listesi önbellekte, bkz. _template_index)
     for shape in ("snowglobe", "heart_ceramic", "round_ceramic"):
-        folder = template_base / shape
-        if any(folder.glob(f"{sku}.ai")) or any(folder.glob(f"{sku}_template*.ai")):
+        plain, templated = _template_index(shape)
+        if f"{sku}.ai" in plain or sku in templated:
             return shape
 
     # Template yok — prefix'e göre etiketle
@@ -158,6 +191,42 @@ def parse_jsx_summary(output: str) -> dict:
     }
 
 
+BATCHES_DIR = Path(os.getenv(
+    "BATCHES_DIR", str(Path.home() / "Desktop/autoprint-enterprise/data/batches")))
+BATCH_KEEP_DAYS = int(os.getenv("BATCH_KEEP_DAYS", "10"))
+MIN_FREE_GB = float(os.getenv("MIN_FREE_GB", "20"))
+_BATCH_DIR_RE = re.compile(r"^\d{4}-\d+-\d+_\d+$")  # Render_Sheet.jsx getTimestamp() klasörleri
+
+
+def cleanup_old_batches(keep_days: int = BATCH_KEEP_DAYS, base: Path | None = None) -> tuple[int, int]:
+    """keep_days günden eski batch klasörlerini siler (son değişiklik zamanına göre).
+    Sadece JSX'in oluşturduğu tarih adlı klasörlere dokunur. (silinen klasör, açılan byte) döner."""
+    base = base or BATCHES_DIR
+    cutoff = time.time() - keep_days * 86400
+    removed = freed = 0
+    try:
+        entries = list(os.scandir(base))
+    except OSError:
+        return 0, 0
+    for e in entries:
+        if not (e.is_dir(follow_symlinks=False) and _BATCH_DIR_RE.match(e.name)):
+            continue
+        try:
+            if e.stat(follow_symlinks=False).st_mtime >= cutoff:
+                continue
+            size = sum(f.stat().st_size for f in Path(e.path).rglob("*") if f.is_file())
+            shutil.rmtree(e.path)
+        except OSError:
+            continue
+        removed += 1
+        freed += size
+    return removed, freed
+
+
+def free_disk_gb(path: Path | None = None) -> float:
+    return shutil.disk_usage(path or BATCHES_DIR).free / 1e9
+
+
 class JSXTrigger:
     def __init__(self):
         self.jsx_path = Path(JSX_SCRIPT_PATH)
@@ -190,6 +259,24 @@ class JSXTrigger:
                 ),
             }
         try:
+            # Disk dolarsa Illustrator sheet kaydederken "Error 8700" ile yarıda kalıyor:
+            # önce eski batch'leri temizle, yine yer yoksa hiç başlama.
+            removed, freed = cleanup_old_batches()
+            if removed:
+                print(f"[AutoPrint] {removed} eski batch klasörü silindi ({freed / 1e9:.1f} GB)")
+            free_gb = free_disk_gb()
+            if free_gb < MIN_FREE_GB:
+                return {
+                    "success": False,
+                    "returncode": None,
+                    "output": "",
+                    "error": (
+                        f"Diskte yeterli yer yok: {free_gb:.1f} GB boş, en az {MIN_FREE_GB:.0f} GB "
+                        f"gerekli ({BATCH_KEEP_DAYS} günden eski batch'ler zaten silindi). "
+                        "Illustrator yarıda kalmasın diye gönderim başlatılmadı. "
+                        "Yer açıp tekrar gönderin."
+                    ),
+                }
             RENDER_OPTIONS_FILE.unlink(missing_ok=True)
             if save_pdf:
                 RENDER_OPTIONS_FILE.write_text('{"save_pdf": true}', encoding="utf-8")

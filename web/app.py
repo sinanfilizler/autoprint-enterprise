@@ -1,6 +1,11 @@
+import faulthandler
 import os
+import signal
 import sys
 import tempfile
+
+# Takılma teşhisi: `kill -USR1 <pid>` tüm thread'lerin Python yığınını stderr'e (log) yazar
+faulthandler.register(signal.SIGUSR1, all_threads=True)
 from datetime import datetime
 from pathlib import Path
 
@@ -360,8 +365,8 @@ def _orders_to_df(orders: list[dict], font_map: dict | None = None) -> pd.DataFr
         pt = detect_product_type(o.get("sku", ""))
         font = resolve_font(pt, o.get("font_option", "SERIF"))
         rows.append({
-            "Order ID":    o.get("order_id", ""),
-            "Item ID":     o.get("order_item_id", ""),
+            "Order ID":    str(o.get("order_id", "")),
+            "Item ID":     str(o.get("order_item_id", "")),
             "SKU":         o.get("sku", ""),
             "Adet":        o.get("qty", 1),
             "İsim":        o.get("name", ""),
