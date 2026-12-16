@@ -30,6 +30,7 @@ _BRAND_TMP = tempfile.TemporaryDirectory()
 def setUpModule():
     # Testler gerçek data/crmc_branding.json ve .env markalama ayarından etkilenmesin (varsayılan: kapalı)
     cp.BRANDING_FILE = Path(_BRAND_TMP.name) / "crmc_branding.json"
+    cp.PARSE_CACHE_FILE = Path(_BRAND_TMP.name) / "crmc_parse_cache.pkl"   # gerçek data/ önbelleğine yazılmasın
     for k in cp.BRANDING_DEFAULTS:
         os.environ.pop(k, None)
 
@@ -261,6 +262,59 @@ class ScanTests(unittest.TestCase):
             res = cp.scan_inbox(d, PREFIXES)
         self.assertEqual([(b.order_id, b.package_id) for b in res.blocks], [(OID[0], "a"), (OID[1], "b")])
         self.assertEqual([w["tür"] for w in res.warnings], ["Kopya order ID"])
+
+    def test_slips_not_kept_in_memory(self):
+        with make_inbox({"a.zip": zip_bytes([page(OID[0], item("crmc1"))])}) as d:
+            res = cp.scan_inbox(d, PREFIXES)
+            for hit in cp._ZIP_CACHE.values():                  # önbellekte PDF baytı yok
+                self.assertFalse(any(isinstance(x, bytes) for x in hit))
+            pkg = res.packages[0]
+            self.assertTrue(pkg.slips.startswith(b"%PDF"))      # gerektiğinde diskten okunur
+            # Arşive taşındıysa oradan okunur
+            (Path(d) / cp.ARCHIVE_DIR).mkdir()
+            (Path(d) / "a.zip").rename(Path(d) / cp.ARCHIVE_DIR / "a.zip")
+            self.assertTrue(pkg.slips.startswith(b"%PDF"))
+
+    def test_reprint_scans_only_recent_archive(self):
+        now = time.time()
+        new_name = time.strftime("%y---%m.%d---%H.%M---new.zip", time.localtime(now - 3 * 86400))
+        old_name = time.strftime("%y---%m.%d---%H.%M---old.zip", time.localtime(now - 40 * 86400))
+        with make_inbox({}) as d:
+            arch = Path(d) / cp.ARCHIVE_DIR
+            arch.mkdir()
+            (arch / new_name).write_bytes(zip_bytes([page(OID[0], item("crmc1"))]))
+            (arch / old_name).write_bytes(zip_bytes([page(OID[1], item("crmc2"))]))
+            for f in arch.iterdir():                            # "henüz yazılıyor" sayılmasın
+                os.utime(f, (now - 120, now - 120))
+            self.assertEqual(cp.scan_inbox(d, PREFIXES, now=now).packages, [])
+            res = cp.scan_inbox(d, PREFIXES, now=now, include_archive=True)
+        self.assertEqual([b.order_id for b in res.blocks], [OID[0]])
+
+    def test_build_pdfs_reads_only_used_packages(self):
+        class Lazy(dict):
+            read = []
+            def __getitem__(self, k):
+                Lazy.read.append(k)
+                return super().__getitem__(k)
+        blocks, _ = parse([page(OID[0], item("crmc1"))])
+        slips = Lazy(pkg=slips_pdf([page(OID[0], item("crmc1"))]), other=b"not read")
+        files = cp.build_pdfs(blocks, slips, "R1")
+        self.assertTrue(files)
+        self.assertEqual(Lazy.read, ["pkg"])
+
+    def test_parse_cache_survives_restart(self):
+        with make_inbox({"a.zip": zip_bytes([page(OID[0], item("crmc1"))])}) as d:
+            first = cp.scan_inbox(d, PREFIXES)
+            self.assertTrue(cp.PARSE_CACHE_FILE.exists())
+            # Yeniden başlatma: hafıza boş, disk dosyası okunur, ZIP tekrar ayrıştırılmaz
+            cp._ZIP_CACHE.clear()
+            cp._disk_cache_loaded = False
+            real, cp.parse_slips = cp.parse_slips, None
+            try:
+                second = cp.scan_inbox(d, PREFIXES)
+            finally:
+                cp.parse_slips = real
+        self.assertEqual([b.key for b in second.blocks], [b.key for b in first.blocks])
 
     def test_stale_inbox(self):
         with make_inbox({"a.zip": zip_bytes([page(OID[0], item("crmc1"))])}, age=45 * 60) as d:

@@ -80,7 +80,8 @@ def render_crmc_package(sc) -> None:
     c1, c2, c3 = st.columns([1, 1, 1])
     use_date = c1.checkbox("ZIP tarihine göre filtrele", key="crmc_use_date")
     day = c2.date_input("Tarih", value=date.today(), key="crmc_day", disabled=not use_date)
-    reprint = c3.checkbox("Tekrar bas (basılmışları da göster)", key="crmc_reprint")
+    reprint = c3.checkbox("Tekrar bas (basılmışları da göster)", key="crmc_reprint",
+                          help=f"Arşivden ({cp.ARCHIVE_DIR}) sadece son {cp.REPRINT_ARCHIVE_DAYS} günün ZIP'leri taranır.")
 
     candidates = [
         b for b in res.blocks
@@ -155,7 +156,8 @@ def render_crmc_package(sc) -> None:
     st.markdown(f"**Bloklar** (# = PDF sırası, — = bu kapsamda PDF'e girmez; {len(selected)}/{len(candidates)} blok)")
     st.dataframe(_block_rows(candidates, selected, printed), use_container_width=True, hide_index=True)
 
-    slips = {p.package_id: p.slips for p in res.packages if p.package_id in shown_pkgs}
+    # Tembel: slips.pdf sadece önizleme / PDF Oluştur anında ve sadece gereken paket için diskten okunur
+    slips = cp.SlipsByPackage(p for p in res.packages if p.package_id in shown_pkgs)
     branding = _render_branding(cp.sort_blocks(selected), slips)
 
     if st.button("📄 PDF Oluştur", type="primary", key="crmc_build", disabled=not selected):

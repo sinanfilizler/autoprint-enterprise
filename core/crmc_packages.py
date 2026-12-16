@@ -13,13 +13,16 @@ from __future__ import annotations
 import io
 import json
 import os
+import pickle
 import copy
+import functools
 import re
 import threading
 import time
 import zipfile
-from dataclasses import dataclass, field
-from datetime import datetime
+from collections.abc import Mapping
+from dataclasses import dataclass, field, fields as dc_fields
+from datetime import datetime, timedelta
 from pathlib import Path
 
 DEFAULT_INBOX = "/Volumes/CRMC_Inbox"
@@ -35,6 +38,7 @@ MIN_AGE_SEC = 10            # son 10 sn'de değişen ZIP henüz yazılıyor olab
 STALE_MIN = 30              # en yeni ZIP bundan eskiyse "indirme duruyor olabilir"
 ARCHIVE_DIR = "_basildi"    # bütün blokları basılmış ZIP'ler inbox içinde buraya taşınır (silinmez)
 ARCHIVE_MIN_AGE_DAYS = 2    # bundan yeni ZIP'ler basılmış olsa da yerinde kalır
+REPRINT_ARCHIVE_DAYS = 14   # "Tekrar bas": arşivden sadece bu kadar günlük ZIP'ler taranır (hepsi ~6 dk, 4 GB)
 BLOCKS_PER_FILE = 100
 OTHER_LABEL = "DİĞER SKU'LU BLOKLAR"
 
@@ -167,8 +171,13 @@ class Package:
     package_id: str
     zip_name: str
     mtime: float
-    slips: bytes
+    zip_path: Path
     blocks: list[Block] = field(default_factory=list)
+
+    @property
+    def slips(self) -> bytes:
+        """slips.pdf hafızada tutulmaz (inbox 500 MB, arşivle 3.6 GB ediyordu); gerektiğinde ZIP'ten okunur."""
+        return load_slips(self.zip_path)
 
     @property
     def dt(self) -> datetime:
@@ -328,12 +337,96 @@ def _read_slips(raw: bytes) -> bytes | None:
 # Ağ paylaşımındaki her ZIP'i her taramada baştan okumak dakikalar sürüyordu (1700 ZIP ≈ 2 dk);
 # her yeni panel oturumu da tarama başlattığı için taramalar üst üste biniyordu.
 # Ayrıştırma sonucu (ad, boyut, tarih) anahtarıyla süreç içinde tutulur, sadece yeni/değişen ZIP okunur.
+# Önbellekte sadece bloklar/uyarılar var, slips.pdf'in kendisi yok (Package.slips diskten okur).
 _ZIP_CACHE: dict[tuple, tuple] = {}
 _ZIP_CACHE_LOCK = threading.Lock()
+# Aynı anda açılan iki oturum aynı ZIP'leri iki kez ayrıştırmasın: ikinci tarama birinciyi bekler
+_SCAN_LOCK = threading.Lock()
+
+# Önbellek diske de yazılır: panel yeniden başlayınca 450 inbox + 2500 arşiv ZIP'i baştan okumak dakikalar sürüyordu.
+# Block/Item alanları değişirse imza tutmaz, dosya yok sayılır ve baştan ayrıştırılır.
+PARSE_CACHE_FILE = Path(__file__).parent.parent / "data" / "crmc_parse_cache.pkl"
+PARSE_CACHE_KEEP_DAYS = 45      # daha eski ZIP'lerin kaydı dosyadan atılır
+_disk_cache_loaded = False
+_disk_cache_dirty = False
+
+
+def _cache_signature() -> tuple:
+    return ("v1", tuple(f.name for f in dc_fields(Item)), tuple(f.name for f in dc_fields(Block)))
+
+
+def _load_disk_cache() -> None:
+    global _disk_cache_loaded
+    if _disk_cache_loaded:
+        return
+    _disk_cache_loaded = True
+    try:
+        with open(PARSE_CACHE_FILE, "rb") as f:
+            data = pickle.load(f)
+        if data.get("sig") == _cache_signature():
+            with _ZIP_CACHE_LOCK:
+                for k, v in data["entries"].items():
+                    _ZIP_CACHE.setdefault(k, v)
+    except FileNotFoundError:
+        pass
+    except Exception:  # bozuk / eski biçim: yok say, baştan ayrıştırılır
+        pass
+
+
+def _save_disk_cache(now: float) -> None:
+    global _disk_cache_dirty
+    if not _disk_cache_dirty:
+        return
+    cutoff = now - PARSE_CACHE_KEEP_DAYS * 86400
+    with _ZIP_CACHE_LOCK:
+        entries = {k: v for k, v in _ZIP_CACHE.items() if k[2] >= cutoff}
+        _disk_cache_dirty = False
+    try:
+        PARSE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = PARSE_CACHE_FILE.with_suffix(".tmp")
+        with open(tmp, "wb") as f:
+            pickle.dump({"sig": _cache_signature(), "entries": entries}, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, PARSE_CACHE_FILE)
+    except OSError:
+        pass  # önbellek yazılamazsa tarama yine çalışır
+
+
+@functools.lru_cache(maxsize=8)
+def _load_slips_cached(path: str, mtime: float) -> bytes | None:
+    return _read_slips(Path(path).read_bytes())
+
+
+def load_slips(zip_path: Path) -> bytes:
+    """ZIP'teki slips.pdf. Bu arada arşive taşındıysa (_basildi) oradan okunur."""
+    p = Path(zip_path)
+    if not p.exists():
+        alt = (p.parent.parent / p.name) if p.parent.name == ARCHIVE_DIR else (p.parent / ARCHIVE_DIR / p.name)
+        if alt.exists():
+            p = alt
+    data = _load_slips_cached(str(p), p.stat().st_mtime)
+    if data is None:
+        raise FileNotFoundError(f"slips.pdf yok: {p.name}")
+    return data
+
+
+class SlipsByPackage(Mapping):
+    """{package_id: slips.pdf bytes}; her paket sadece istendiğinde diskten okunur."""
+
+    def __init__(self, packages):
+        self._pkgs = {p.package_id: p for p in packages}
+
+    def __getitem__(self, pid: str) -> bytes:
+        return self._pkgs[pid].slips
+
+    def __iter__(self):
+        return iter(self._pkgs)
+
+    def __len__(self) -> int:
+        return len(self._pkgs)
 
 
 def _parse_zip(p: Path, pkg_id: str, mtime: float):
-    """(slips, blocks, warns) ya da tekrar denenecekse neden metni. Bloklar kopya döner (sonradan değiştiriliyor)."""
+    """(blocks, warns) ya da tekrar denenecekse neden metni. Bloklar kopya döner (sonradan değiştiriliyor)."""
     try:
         size = p.stat().st_size
     except OSError as e:
@@ -352,17 +445,20 @@ def _parse_zip(p: Path, pkg_id: str, mtime: float):
             blocks, warns = parse_slips(slips, pkg_id, p.name)
         except Exception as e:  # bozuk / yarım PDF
             return f"slips.pdf okunamadı ({type(e).__name__})"
-        hit = (slips, blocks, warns)
+        hit = (blocks, warns)
+        global _disk_cache_dirty
         with _ZIP_CACHE_LOCK:
             _ZIP_CACHE[key] = hit
-    slips, blocks, warns = hit
-    return slips, copy.deepcopy(blocks), copy.deepcopy(warns)
+            _disk_cache_dirty = True
+    blocks, warns = hit
+    return copy.deepcopy(blocks), copy.deepcopy(warns)
 
 
 def scan_inbox(path: Path | str | None = None, prefixes: tuple[str, ...] | None = None,
                now: float | None = None, include_archive: bool = False) -> ScanResult:
     """Inbox'ı okur (sadece okuma). Paketleri ayrıştırır, kopya order ID'lerde ilkini tutar.
-    include_archive: basılıp taşınmış ZIP'lere (ARCHIVE_DIR) de bakar, tekrar baskı için."""
+    include_archive: basılıp taşınmış ZIP'lere (ARCHIVE_DIR) de bakar, tekrar baskı için; sadece son
+    REPRINT_ARCHIVE_DAYS günün ZIP'leri (tarih dosya adından, eskilerine hiç dokunulmaz)."""
     path = Path(path) if path else inbox_path()
     prefixes = sku_prefixes() if prefixes is None else prefixes
     now = time.time() if now is None else now
@@ -373,11 +469,29 @@ def scan_inbox(path: Path | str | None = None, prefixes: tuple[str, ...] | None 
         # Orijinal 'x.zip', Chrome kopyası 'x (1).zip'den önce gelsin
         entries = list(path.iterdir())
         if include_archive and (path / ARCHIVE_DIR).is_dir():
-            entries += list((path / ARCHIVE_DIR).iterdir())
+            cutoff = datetime.fromtimestamp(now) - timedelta(days=REPRINT_ARCHIVE_DAYS)
+            for a in (path / ARCHIVE_DIR).iterdir():
+                adt = zip_datetime(a.name)
+                if adt is None:
+                    try:
+                        adt = datetime.fromtimestamp(a.stat().st_mtime)
+                    except OSError:
+                        continue
+                if adt >= cutoff:
+                    entries.append(a)
         entries = sorted(entries, key=lambda p: (package_id_from_name(p.name), len(p.name), p.name))
     except OSError as e:
         return ScanResult(False, error=f"Inbox okunamadı: {path} ({e})")
 
+    with _SCAN_LOCK:
+        _load_disk_cache()
+        try:
+            return _scan_entries(entries, prefixes, now)
+        finally:
+            _save_disk_cache(now)
+
+
+def _scan_entries(entries: list[Path], prefixes: tuple[str, ...], now: float) -> ScanResult:
     res = ScanResult(True)
     seen_pkg: set[str] = set()
     seen_orders: dict[str, str] = {}
@@ -406,7 +520,7 @@ def scan_inbox(path: Path | str | None = None, prefixes: tuple[str, ...] | None 
         if isinstance(parsed, str):
             res.retry.append({"zip": name, "neden": parsed})
             continue
-        slips, blocks, warns = parsed
+        blocks, warns = parsed
 
         all_skus = [s for b in blocks for s in b.skus]
         if not any(is_listed_sku(s, prefixes) for s in all_skus):
@@ -415,7 +529,7 @@ def scan_inbox(path: Path | str | None = None, prefixes: tuple[str, ...] | None 
 
         seen_pkg.add(pkg_id)
         res.warnings.extend(warns)
-        pkg = Package(pkg_id, name, mtime, slips)
+        pkg = Package(pkg_id, name, mtime, p)
         for b in blocks:
             b.is_other = not b.items or not all(is_listed_sku(s, prefixes) for s in b.skus)
             if b.order_id:
@@ -631,10 +745,7 @@ def archive_printed(res: ScanResult, printed: dict, path: Path | str | None = No
             moved += 1
         except OSError as e:
             errors.append(f"{f.name}: taşınamadı ({e})")
-    # Taşınanlar artık taranmıyor; hafızada tutulmasınlar
-    with _ZIP_CACHE_LOCK:
-        for k in [k for k in _ZIP_CACHE if package_id_from_name(k[0]) in done]:
-            del _ZIP_CACHE[k]
+    # Önbellek girdileri kalır (küçük, PDF yok): "Tekrar bas" arşivi taradığında yeniden ayrıştırılmaz
     return moved, errors
 
 
@@ -1027,8 +1138,11 @@ def build_pdfs(blocks: list[Block], slips_by_package: dict[str, bytes], run_id: 
             warnings_out.append(_warn("yazı fontu bulunamadı", detail=str(brand.get("CRMC_FOOTER_FONT", ""))))
 
     blocks = sort_blocks(blocks)
-    readers = {pid: PdfReader(io.BytesIO(data)) for pid, data in slips_by_package.items()}
-    plumbers = {pid: pdfplumber.open(io.BytesIO(data)) for pid, data in slips_by_package.items()}
+    # Sadece bu bloklarda geçen paketler okunur (slips_by_package tembel olabilir: SlipsByPackage)
+    used = list(dict.fromkeys(b.package_id for b in blocks))
+    datas = {pid: slips_by_package[pid] for pid in used if pid in slips_by_package}
+    readers = {pid: PdfReader(io.BytesIO(data)) for pid, data in datas.items()}
+    plumbers = {pid: pdfplumber.open(io.BytesIO(data)) for pid, data in datas.items()}
     chunks = [blocks[i:i + per_file] for i in range(0, len(blocks), per_file)] or [[]]
     out = []
     num = 0
