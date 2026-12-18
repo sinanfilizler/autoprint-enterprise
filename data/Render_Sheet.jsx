@@ -292,6 +292,16 @@
         return cat.replace(/[\/\\:*?"<>|]/g, "_") + catCounters[key];
     }
 
+    // .ai sheet'ler sadece Illustrator'da açılıyor: gömülü PDF kopyası (PDF uyumluluğu) kapalı,
+    // dosya yaklaşık yarıya iner. Illustrator kendi verisini okur, içerik ve kalite aynı.
+    function aiOptions() {
+        var so = new IllustratorSaveOptions();
+        so.pdfCompatible = false;
+        so.compressed = true;
+        so.embedICCProfile = false;
+        return so;
+    }
+
     function pdfOptions() {
         var po = new PDFSaveOptions();
         po.compatibility = PDFCompatibility.ACROBAT7;
@@ -401,7 +411,7 @@
             var fNameSheet = "sheet_"+pad(s+1)+"_"+sh+(SAVE_PDF ? ".pdf" : ".ai");
             if (SAVE_PDF) { var catName = categoryFileName(allSheetIds); if (catName) fNameSheet = catName + ".pdf"; }
             if (SAVE_PDF) { outlineAllstar(doc); doc.saveAs(File(bf.fsName+"/"+fNameSheet), pdfOptions()); }
-            else doc.saveAs(File(bf.fsName+"/"+fNameSheet));
+            else doc.saveAs(File(bf.fsName+"/"+fNameSheet), aiOptions());
             doc.close(SaveOptions.DONOTSAVECHANGES);
             try { writeFitReport(bf, fNameSheet, sheetFits); } catch(e) { errorMsgs.push("fit_report: "+e); }
             sheetCount++;
